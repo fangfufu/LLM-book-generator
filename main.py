@@ -9,10 +9,13 @@ from src.config import load_config
 from src.orchestrator import run_generation_process
 
 
-def run_cli():
+def run_cli(config_path=None):
     """Runs the command-line book generation process."""
     # Load configuration
-    config = load_config()
+    if config_path:
+        config = load_config(config_path)
+    else:
+        config = load_config()
     debug_options = config.get("debug_options", {})
     log_output_path = debug_options.get("log_output_path")
 
@@ -39,7 +42,7 @@ def run_cli():
     )
 
     logging.info("Starting book generation process from CLI...")
-    run_generation_process()
+    run_generation_process(config_path=config_path)
     logging.info("Book generation process finished.")
 
 
@@ -48,6 +51,11 @@ def main():
     parser = argparse.ArgumentParser(description="LLM Book Generator")
     parser.add_argument(
         "--cli", action="store_true", help="Run in command-line interface mode."
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to the configuration YAML file (default: config.yaml).",
     )
     args = parser.parse_args()
 
@@ -60,7 +68,7 @@ def main():
     matplotlib.pyplot.switch_backend("Agg")
 
     if args.cli:
-        run_cli()
+        run_cli(config_path=args.config)
     else:
         # Run the GUI application
         try:

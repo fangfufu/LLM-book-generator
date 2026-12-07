@@ -24,14 +24,11 @@ from src.generators.common import (
     update_character_list,
 )
 from src.generators.fiction import (
-    generate_fiction_chapter_content,
+    generate_fiction_chapter,
     generate_fiction_chapter_outline,
-    generate_fiction_chapter_pass1,
-    generate_fiction_chapter_pass2,
     generate_location_list,
     generate_overall_story,
     summarize_fiction_chapter,
-    update_location_list,
 )
 from src.generators.non_fiction import (
     generate_chapter_outline,
@@ -57,10 +54,12 @@ from src.generators.scratchpad import (
     load_specific_character_notes,
     load_specific_location_notes,
     normalize_location_key,
-    save_chapter_pass,
+    save_chapter_content,
     save_chapter_summary,
     title_case_location_name,
     update_scratchpad_entities,
+    upsert_character_entity,
+    upsert_location_entity,
 )
 
 __all__ = [
@@ -80,10 +79,8 @@ __all__ = [
     "generate_chapter_outline",
     "generate_chapter_summary",
     "generate_character_list",
-    "generate_fiction_chapter_content",
+    "generate_fiction_chapter",
     "generate_fiction_chapter_outline",
-    "generate_fiction_chapter_pass1",
-    "generate_fiction_chapter_pass2",
     "generate_front_matter",
     "generate_location_list",
     "generate_overall_story",
@@ -110,12 +107,13 @@ __all__ = [
     "load_specific_character_notes",
     "load_specific_location_notes",
     "normalize_location_key",
-    "save_chapter_pass",
+    "save_chapter_content",
     "save_chapter_summary",
     "save_summary_to_markdown",
     "summarize_fiction_chapter",
     "title_case_location_name",
     "update_character_list",
-    "update_location_list",
     "update_scratchpad_entities",
+    "upsert_character_entity",
+    "upsert_location_entity",
 ]

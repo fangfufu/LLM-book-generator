@@ -4,8 +4,6 @@ import pathlib
 import sys
 import time
 
-import requests
-
 from src.config import load_config
 from src.constants import DEFAULT_WRITING_TONE
 from src.emitter import assemble_docx, assemble_marketing_docx
@@ -29,9 +27,8 @@ from src.generators.common import (
     save_summary_to_markdown,
 )
 from src.generators.fiction import (
+    generate_fiction_chapter,
     generate_fiction_chapter_outline,
-    generate_fiction_chapter_pass1,
-    generate_fiction_chapter_pass2,
     generate_location_list,
     generate_overall_story,
     summarize_fiction_chapter,
@@ -42,7 +39,6 @@ from src.generators.non_fiction import (
     generate_section_titles,
 )
 from src.generators.scratchpad import (
-    detect_relevant_entities,
     get_scratchpad_dir,
     has_initialized_scratchpad,
     init_scratchpad,
@@ -51,13 +47,11 @@ from src.generators.scratchpad import (
     load_characters_from_scratchpad,
     load_location_summary_text,
     load_locations_from_scratchpad,
-    load_specific_character_notes,
-    load_specific_location_notes,
-    save_chapter_pass,
+    save_chapter_content,
     save_chapter_summary,
     update_scratchpad_entities,
 )
-from src.llm import setup_environment
+from src.llm import get_configured_model_name, verify_provider_connection
 from src.utils import sanitize_filename
 
 
@@ -121,8 +115,8 @@ def run_generation_process_fiction(config, output_base_dir, equation_image_dir):
         logging.critical("Fatal: Failed to generate chapter outline. Exiting.")
         sys.exit(1)
 
-    # 5. Write each chapter (two-pass process using scratchpad notes).
-    logging.info("--- Generating Fiction Chapter Content (Two-Pass Scratchpad) ---")
+    # 5. Write each chapter (single-pass agentic generation using scratchpad tools).
+    logging.info("--- Generating Fiction Chapter Content (Single-Pass Scratchpad) ---")
     body_matter = {}
     previous_chapters_summaries = []
 
@@ -153,11 +147,11 @@ def run_generation_process_fiction(config, output_base_dir, equation_image_dir):
         if not previous_chapters_summary_str:
             previous_chapters_summary_str = "This is the first chapter."
 
-        # Pass 1: Generate chapter draft using short summary of characters and locations
+        # Single-pass chapter generation; the agent queries scratchpad notes on demand
         char_summary_str = load_character_summary_text(scratchpad_dir)
         loc_summary_str = load_location_summary_text(scratchpad_dir)
 
-        pass1_content = generate_fiction_chapter_pass1(
+        final_content = generate_fiction_chapter(
             config,
             previous_chapters_summary_str,
             chapter_title,
@@ -166,49 +160,13 @@ def run_generation_process_fiction(config, output_base_dir, equation_image_dir):
             location_summary=loc_summary_str,
             writing_tone=writing_tone,
             chapter_num=chapter_num,
+            scratchpad_dir=scratchpad_dir,
         )
-        save_chapter_pass(
+        save_chapter_content(
             scratchpad_dir,
             chapter_num,
             chapter_title,
-            pass_number=1,
-            content=pass1_content,
-        )
-
-        # Pass 2: Regenerate without character/location summaries, but with specific notes from scratchpad
-        detected_chars, detected_locs = detect_relevant_entities(
-            scratchpad_dir, chapter_title, chapter_summary, pass1_content
-        )
-        logging.info(
-            f"Chapter {chapter_num} active entities: {len(detected_chars)} characters ({', '.join(detected_chars) or 'None'}), "
-            f"{len(detected_locs)} locations ({', '.join(detected_locs) or 'None'})."
-        )
-        char_notes_str = load_specific_character_notes(scratchpad_dir, detected_chars)
-        loc_notes_str = load_specific_location_notes(scratchpad_dir, detected_locs)
-
-        pass2_content = generate_fiction_chapter_pass2(
-            config,
-            previous_chapters_summary_str,
-            chapter_title,
-            chapter_summary,
-            pass1_draft=pass1_content,
-            character_notes=char_notes_str,
-            location_notes=loc_notes_str,
-            writing_tone=writing_tone,
-            chapter_num=chapter_num,
-        )
-
-        final_content = (
-            pass2_content
-            if pass2_content and "Content generation failed" not in pass2_content
-            else pass1_content
-        )
-        save_chapter_pass(
-            scratchpad_dir,
-            chapter_num,
-            chapter_title,
-            pass_number=2,
-            content=final_content,
+            final_content,
         )
         body_matter[chapter_title] = [{"title": "", "content": final_content}]
 
@@ -566,51 +524,21 @@ def run_generation_process_non_fiction(config, output_base_dir, equation_image_d
         logging.error("Main book DOCX file failed to save.")
 
 
-def run_generation_process():
+def run_generation_process(config_path=None):
     logging.info("Starting book generation process...")
     start_time = time.time()
-    config = load_config()
-    setup_environment()
+    if config_path:
+        config = load_config(config_path)
+    else:
+        config = load_config()
 
     api_settings = config.get("api_settings", {})
 
-    api_provider = api_settings.get("provider", "llama_cpp")
-    if api_provider in ("llama_cpp", "llama.cpp"):
-        llama_cpp_settings = api_settings.get(
-            "llama_cpp", config.get("llama_cpp_settings", {})
-        )
-        llama_cpp_base_url = llama_cpp_settings.get("base_url", "http://localhost:8080")
-        try:
-            logging.info(
-                f"llama.cpp API provider selected. Attempting to connect to: {llama_cpp_base_url}"
-            )
-            connected = False
-            for endpoint in ["/health", "/props", "/v1/models", ""]:
-                try:
-                    resp = requests.get(
-                        f"{llama_cpp_base_url.rstrip('/')}{endpoint}", timeout=5
-                    )
-                    if resp.status_code < 500:
-                        connected = True
-                        break
-                except requests.exceptions.RequestException:
-                    continue
-            if not connected:
-                raise requests.exceptions.ConnectionError(
-                    f"Could not connect to llama.cpp server at {llama_cpp_base_url}"
-                )
-            logging.info(
-                f"Successfully connected to llama.cpp server at {llama_cpp_base_url}"
-            )
-        except requests.exceptions.RequestException as e:
-            logging.error(
-                f"Error: Could not connect or communicate with llama.cpp server at {llama_cpp_base_url}. Error: {e}. Please ensure llama.cpp is running and accessible."
-            )
-            sys.exit(1)
-    else:
-        logging.error(
-            f"Unsupported API provider '{api_provider}' specified in config. Supported: 'llama_cpp'. Exiting."
-        )
+    # Validate provider configuration, credentials, and local server reachability upfront.
+    try:
+        verify_provider_connection(config)
+    except (ValueError, RuntimeError) as e:
+        logging.error(f"Provider verification failed: {e}")
         sys.exit(1)
 
     output_base_dir_str = config.get("output_dir", "output")
@@ -654,13 +582,7 @@ def run_generation_process():
     topic_hash = hashlib.sha1(main_topic.encode("utf-8")).hexdigest()[:8]
     topic_dir_name = f"{sanitized_topic}_{topic_hash}"
 
-    if api_provider in ("llama_cpp", "llama.cpp"):
-        llama_cpp_conf = api_settings.get(
-            "llama_cpp", api_settings.get("llama.cpp", {})
-        )
-        model_name_for_cache = llama_cpp_conf.get("model") or "llama_cpp_default_model"
-    else:
-        model_name_for_cache = "unknown_api_provider_model"
+    model_name_for_cache = get_configured_model_name(config)
     sanitized_model_name = sanitize_filename(model_name_for_cache, 30)
     logging.info(f"Using model name for cache path: '{sanitized_model_name}'")
 

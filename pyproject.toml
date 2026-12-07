@@ -28,11 +28,9 @@ dependencies = [
   "pymdown-extensions==12.2",
   "pyside6==6.12.0",
   "python-docx==1.2.0",
-  "python-dotenv==1.2.4",
   "pyyaml==6.0.3",
   "randomwords==0.4.0",
-  "requests==2.34.2",
-  "transformers==5.19.0",
+  "tau-ai>=0.4.13",
 ]
 
 [project.optional-dependencies]
@@ -50,6 +48,10 @@ packages = [
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+markers = [
+  "integration: live tests against a running local llama.cpp server",
+]
+addopts = "-m 'not integration'"
 
 [tool.pyright]
 venvPath = "."

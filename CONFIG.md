@@ -3,34 +3,54 @@
 The behavior of AI Book Weaver is primarily controlled by the `config.yaml`
 file. Below is an overview of its main sections and common options.
 
-- **`api_settings`**: Configures the LLM provider and caching.
+- **`api_settings`**: Configures the LLM provider (via the Tau framework),
+  credentials, agentic behaviour, and caching.
 
-  - `provider`: Set to `"llama_cpp"`.
-  - `llama_cpp`:
-    - `base_url`: E.g., `"http://localhost:8080"`.
-    - `endpoint`: (Optional) API endpoint path. Defaults to
-      `/v1/chat/completions` (recommended for chat and instruction-tuned models
-      with chat templates). Can be set to `/completion` for raw completion.
-    - `model`: E.g., `"llama-3"`.
-    - `temperature`: Controls randomness (e.g., `0.8`).
-    - `tokenizer_model`: (Optional) For client-side token counting if server
-      `/tokenize` is not used, e.g., `"NousResearch/Meta-Llama-3-8B-Instruct"`.
-    - `context_window_size`: (Optional) Context window size (`n_ctx`) for
-      llama.cpp.
-    - `disable_reasoning`: (Optional, boolean, default: `false`) When `false`,
-      reasoning is enabled and processed by the backend (streaming thinking
-      tokens and logging reasoning), while reasoning text (`<think>` blocks and
-      reasoning deltas) is automatically stripped from the final generated
-      response. When `true`, reasoning is explicitly suppressed.
-    - `llm_options`: (Optional) Additional parameters passed directly to
-      llama.cpp (e.g. `n_predict`, `top_k`, `top_p`, `repeat_penalty`,
-      `reasoning_budget`).
-    - `max_retries`, `retry_delay_seconds`: For API call resilience.
-    - `request_timeout_seconds`: Timeout for API requests in seconds.
+  - `provider`: The model provider to use. Local OpenAI-compatible servers use
+    `"llama_cpp"` (default), `"ollama"`, or `"openai_compatible"`. Any of the
+    28+ built-in Tau catalog providers can also be used (e.g. `"openai"`,
+    `"anthropic"`, `"google"`, `"deepseek"`, `"openrouter"`, `"huggingface"`,
+    `"mistral"`, `"groq"`, ...).
+  - `model`: Model identifier, e.g. `"qwen4:Q8"` for a local llama.cpp server.
+    For catalog providers this may be any model ID (unknown IDs are accepted and
+    passed through).
+  - `credentials_file`: Path to the project credentials JSON file (default:
+    `"tau_credentials.json"`). Relative paths resolve against the project root.
+    Copy `tau_credentials.example.json` to this file and fill in the keys for
+    the cloud providers you want to use. API keys are never stored in
+    `config.yaml`, and `~/.tau/` is never read implicitly.
+  - `base_url`: Base URL of the OpenAI-compatible server. Required for local
+    providers (default: `http://localhost:11434/v1`); bare host URLs such as
+    `http://localhost:11434` automatically get `/v1` appended. Optional for
+    catalog providers (their catalog default is used unless overridden).
+  - `thinking_level`: Reasoning effort for thinking-capable models: `""` or
+    `"off"` disables thinking; otherwise one of `"minimal"`, `"low"`,
+    `"medium"`, `"high"`, `"xhigh"`.
+  - `thinking_format`: How thinking is signalled to the provider. Use
+    `"qwen-chat-template"` for llama.cpp-served Qwen models (sends
+    `chat_template_kwargs: {"enable_thinking": true, "preserve_thinking": true}`);
+    `"openai"` (default) is suitable for most providers. Other supported
+    formats: `"qwen"`, `"deepseek"`, `"zai"`, `"openrouter"`, `"together"`.
+  - `max_tokens`: (Optional) Maximum response tokens. Omit (or set `0`) to use
+    the provider default.
+  - `max_turns`: Maximum number of agent turns for agentic (tool-using) runs
+    (default: `8`).
+  - `enable_scratchpad_tools`: (Boolean, default: `true`) Equips fiction chapter
+    generation and post-chapter scratchpad updates with scratchpad `AgentTool`s
+    (reading character/location notes and prior chapter summaries, and writing
+    continuity updates via validated tool calls).
+  - `timeout_seconds`: Request timeout in seconds (default: `180`).
   - `base_cache_dir`: Path for API call caching (default: `"output/api_cache"`).
-  - `base_scratchpad_dir`: Path for scratchpad storing characters, locations,
-    and two-pass drafts (default: `"output/scratchpad"`).
-  - `default_max_retries`, `default_retry_delay_seconds`: Global retry defaults.
+  - `base_scratchpad_dir`: Path for the scratchpad storing characters,
+    locations, single-pass chapter drafts, and summaries (default:
+    `"output/scratchpad"`).
+  - `default_max_retries`, `default_retry_delay_seconds`: Global retry defaults
+    for API calls.
+  - `terminate_on_api_failure`: (Boolean, default: `false`) Exit the program
+    instead of continuing after all retries are exhausted.
+
+  > Note: sampling parameters such as temperature, context window, and token
+  > limits are configured server-side on `llama-server`, not in this file.
 
 - **`generation_params`**: Controls the content and structure of the book.
 
@@ -74,46 +94,71 @@ file. Below is an overview of its main sections and common options.
 - **`debug_options`**:
 
   - `verbose_debug`: `true` or `false`. Enables detailed LLM call logging and
-    streams responses to the console.
+    streams thinking/response deltas to the console.
   - `save_intermediate_html`: `true` to save the HTML output from Markdown
     conversion (useful for debugging formatting issues).
   - `log_output_path`: (Optional) Path for saving file logs (e.g.,
     `"output/logs/book.log"`).
 
-**Example `config.yaml` Snippet:**
+**Example `config.yaml` Snippet (local llama.cpp with Qwen thinking):**
 
-- ```yaml
-  api_settings:
-    provider: llama_cpp
-    llama_cpp:
-      base_url: http://localhost:8080
-      model: llama-3
-      temperature: 0.8
-      context_window_size: 4096
-    base_cache_dir: output/api_cache   # Cache stored here
-    base_scratchpad_dir: output/scratchpad   # Scratchpad stored here
+```yaml
+api_settings:
+  provider: llama_cpp
+  model: qwen4:Q8
+  credentials_file: tau_credentials.json
+  base_url: http://localhost:11434/v1
+  thinking_level: low
+  thinking_format: qwen-chat-template
+  # max_tokens: 16384
+  max_turns: 8
+  enable_scratchpad_tools: true
+  timeout_seconds: 180
+  default_max_retries: 10
+  default_retry_delay_seconds: 5
+  terminate_on_api_failure: false
+  base_cache_dir: output/api_cache   # Cache stored here
+  base_scratchpad_dir: output/scratchpad   # Scratchpad stored here
 
-  generation_params:
-    # main_topic: "The Secret Life of Urban Foxes" # Leave empty to auto-generate
-    # author_name: "Willow Whisperwind" # Leave empty to auto-generate
-    length_modifier: concise
-    generate_character_list: true # Example for a fictional book
+generation_params:
+  # main_topic: "The Secret Life of Urban Foxes" # Leave empty to auto-generate
+  # author_name: "Willow Whisperwind" # Leave empty to auto-generate
+  length_modifier: concise
+  generate_character_list: true # Example for a fictional book
 
-  style_params:
-    font_name: Garamond
-    font_size: 11.5
-    page_size_preset: 6x9
-    margins_mm:
-      top: 19
-      bottom: 25
-      left: 13  # Outside margin
-      right: 19 # Inside margin (for binding)
-      gutter: 6 # Space for binding
+style_params:
+  font_name: Garamond
+  font_size: 11.5
+  page_size_preset: 6x9
+  margins_mm:
+    top: 19
+    bottom: 25
+    left: 13  # Outside margin
+    right: 19 # Inside margin (for binding)
+    gutter: 6 # Space for binding
 
-  output_dir: my_books   # Output files will go here
+output_dir: my_books   # Output files will go here
 
-  debug_options:
-    verbose_debug: true
-    save_intermediate_html: true
-    log_output_path: output/logs/book.log
-  ```
+debug_options:
+  verbose_debug: true
+  save_intermediate_html: true
+  log_output_path: output/logs/book.log
+```
+
+**Example (cloud provider via Tau catalog):**
+
+```yaml
+api_settings:
+  provider: anthropic
+  model: claude-sonnet-4-6
+  credentials_file: tau_credentials.json
+  thinking_level: medium
+```
+
+Store the matching API key in `tau_credentials.json`:
+
+```json
+{
+  "anthropic": "sk-ant-your-key"
+}
+```

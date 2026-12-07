@@ -1,23 +1,38 @@
 """LLM interaction package handling model connections and API caching."""
 
 from src.llm.api import (
-    StreamThoughtParser,
-    _call_llama_cpp_api_internal,
     _clean_response_text,
     call_llm_api,
     get_cache_path,
     load_from_cache,
     save_to_cache,
-    setup_environment,
 )
+from src.llm.provider import (
+    LOCAL_COMPAT_PROVIDERS,
+    THINKING_FORMAT_CHOICES,
+    THINKING_LEVEL_CHOICES,
+    build_model_provider,
+    get_available_provider_names,
+    get_configured_model_name,
+    get_credential_store,
+    verify_provider_connection,
+)
+from src.llm.tools import create_scratchpad_read_tools, create_scratchpad_write_tools
 
 __all__ = [
-    "StreamThoughtParser",
-    "_call_llama_cpp_api_internal",
     "_clean_response_text",
+    "build_model_provider",
     "call_llm_api",
+    "create_scratchpad_read_tools",
+    "create_scratchpad_write_tools",
+    "get_available_provider_names",
     "get_cache_path",
+    "get_configured_model_name",
+    "get_credential_store",
     "load_from_cache",
     "save_to_cache",
-    "setup_environment",
+    "verify_provider_connection",
+    "LOCAL_COMPAT_PROVIDERS",
+    "THINKING_FORMAT_CHOICES",
+    "THINKING_LEVEL_CHOICES",
 ]

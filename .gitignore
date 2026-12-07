@@ -199,6 +199,7 @@ output/
 
 # Secrets
 .env
+tau_credentials.json
 
 # Generated documents
 generated_books/
