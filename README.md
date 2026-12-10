@@ -89,6 +89,22 @@ back matter, and even marketing materials.
    The generated book and marketing materials will be saved in the directory
    specified in `config.yaml` (default is `"output"`).
 
+## Documentation
+
+Detailed technical documentation and architecture diagrams live in
+[docs/README.md](docs/README.md):
+
+- [System Architecture](docs/architecture.md) — layered architecture, module
+  dependencies, CLI/GUI execution, and workspace layout.
+- [Book Generation Control Flow](docs/book-generation-flow.md) — master
+  bootstrap, fiction and non-fiction pipelines, resumption, and fallbacks.
+- [LLM, Tau Agent & Scratchpad](docs/llm-and-agent-layer.md) — provider
+  resolution, caching, retries, agentic scratchpad tools, and deduplication.
+- [Document Processing & DOCX Pipeline](docs/document-pipeline.md) — Markdown to
+  HTML conversion, LaTeX math rendering, and Word section assembly.
+- [Testing & Development](docs/testing-and-development.md) — unit tests with
+  `FakeProvider`, live integration tests, `prek` hooks, and conventions.
+
 ## Troubleshooting
 
 - **LaTeX Math Rendering Issues:** Ensure your LaTeX distribution is installed
