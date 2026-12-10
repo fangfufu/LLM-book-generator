@@ -17,7 +17,6 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QPushButton,
     QSpinBox,
-    QStackedWidget,
     QTabWidget,
     QTextEdit,
     QVBoxLayout,
@@ -25,6 +24,13 @@ from PySide6.QtWidgets import (
 )
 
 from src.config import get_config_path, load_config
+from src.llm import (
+    LOCAL_COMPAT_PROVIDERS,
+    THINKING_FORMAT_CHOICES,
+    THINKING_LEVEL_CHOICES,
+    get_available_provider_names,
+    get_credential_store,
+)
 from src.orchestrator import run_generation_process
 
 
@@ -159,25 +165,83 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(tab)
         self.tabs.addTab(tab, "API")
 
-        self.widgets["api_settings"] = {"llama_cpp": {}}
+        self.widgets["api_settings"] = {}
 
-        # Provider selection
-        provider_layout = QFormLayout()
+        # Tau backend settings
+        tau_group = QGroupBox("Tau Backend Settings")
+        tau_layout = QFormLayout(tau_group)
         self.widgets["api_settings"]["provider"] = QComboBox()
-        self.widgets["api_settings"]["provider"].addItems(["llama_cpp"])
-        provider_layout.addRow(
-            "API Provider:", self.widgets["api_settings"]["provider"]
+        self.widgets["api_settings"]["provider"].addItems(
+            get_available_provider_names()
         )
-        layout.addLayout(provider_layout)
+        tau_layout.addRow("Provider:", self.widgets["api_settings"]["provider"])
+        self.widgets["api_settings"]["model"] = QLineEdit()
+        tau_layout.addRow("Model:", self.widgets["api_settings"]["model"])
+        self.widgets["api_settings"]["base_url"] = QLineEdit()
+        tau_layout.addRow(
+            "Base URL (local providers):", self.widgets["api_settings"]["base_url"]
+        )
+        self.widgets["api_settings"]["thinking_level"] = QComboBox()
+        self.widgets["api_settings"]["thinking_level"].addItems(
+            [choice for choice in THINKING_LEVEL_CHOICES if choice]
+        )
+        tau_layout.addRow(
+            "Thinking Level:", self.widgets["api_settings"]["thinking_level"]
+        )
+        self.widgets["api_settings"]["thinking_format"] = QComboBox()
+        self.widgets["api_settings"]["thinking_format"].addItems(
+            [choice for choice in THINKING_FORMAT_CHOICES if choice]
+        )
+        tau_layout.addRow(
+            "Thinking Format:", self.widgets["api_settings"]["thinking_format"]
+        )
+        self.widgets["api_settings"]["max_tokens"] = QSpinBox()
+        self.widgets["api_settings"]["max_tokens"].setMaximum(10_000_000)
+        tau_layout.addRow(
+            "Max Tokens (0 = provider default):",
+            self.widgets["api_settings"]["max_tokens"],
+        )
+        self.widgets["api_settings"]["max_turns"] = QSpinBox()
+        self.widgets["api_settings"]["max_turns"].setRange(1, 50)
+        tau_layout.addRow("Max Turns:", self.widgets["api_settings"]["max_turns"])
+        self.widgets["api_settings"]["enable_scratchpad_tools"] = QCheckBox(
+            "Enable Scratchpad Tools for fiction chapters"
+        )
+        tau_layout.addRow(self.widgets["api_settings"]["enable_scratchpad_tools"])
+        self.widgets["api_settings"]["timeout_seconds"] = QSpinBox()
+        self.widgets["api_settings"]["timeout_seconds"].setRange(5, 3600)
+        tau_layout.addRow(
+            "Timeout (s):", self.widgets["api_settings"]["timeout_seconds"]
+        )
+        layout.addWidget(tau_group)
 
-        # Provider-specific settings
-        self.provider_stack = QStackedWidget()
-        llama_cpp_widget = self._create_llama_cpp_group()
-        self.provider_stack.addWidget(llama_cpp_widget)
-        layout.addWidget(self.provider_stack)
-        self.widgets["api_settings"]["provider"].currentIndexChanged.connect(
-            self.provider_stack.setCurrentIndex
+        # Project credentials (tau_credentials.json)
+        credentials_group = QGroupBox("Project Credentials (tau_credentials.json)")
+        credentials_layout = QFormLayout(credentials_group)
+        self.widgets["api_settings"]["credentials_file"] = QLineEdit()
+        credentials_layout.addRow(
+            "Credentials File:", self.widgets["api_settings"]["credentials_file"]
         )
+        self.credential_status_label = QLabel("No credential stored.")
+        self.credential_status_label.setWordWrap(True)
+        credentials_layout.addRow("Status:", self.credential_status_label)
+        key_input_layout = QHBoxLayout()
+        self.widgets["api_settings"]["api_key_input"] = QLineEdit()
+        self.widgets["api_settings"]["api_key_input"].setEchoMode(
+            QLineEdit.EchoMode.Password
+        )
+        self.widgets["api_settings"]["api_key_input"].setPlaceholderText(
+            "API key for the selected provider"
+        )
+        save_key_button = QPushButton("Save Key")
+        save_key_button.clicked.connect(self._save_provider_api_key)
+        delete_key_button = QPushButton("Delete Key")
+        delete_key_button.clicked.connect(self._delete_provider_api_key)
+        key_input_layout.addWidget(self.widgets["api_settings"]["api_key_input"])
+        key_input_layout.addWidget(save_key_button)
+        key_input_layout.addWidget(delete_key_button)
+        credentials_layout.addRow("API Key:", key_input_layout)
+        layout.addWidget(credentials_group)
 
         # Common API settings
         common_group = QGroupBox("Common API Settings")
@@ -201,38 +265,74 @@ class MainWindow(QMainWindow):
         )
         layout.addWidget(common_group)
 
-    def _create_llama_cpp_group(self):
-        group = QGroupBox("llama.cpp Settings")
-        layout = QFormLayout(group)
-        self.widgets["api_settings"]["llama_cpp"]["base_url"] = QLineEdit()
-        layout.addRow(
-            "Base URL:", self.widgets["api_settings"]["llama_cpp"]["base_url"]
+        self.widgets["api_settings"]["provider"].currentTextChanged.connect(
+            self._update_credential_status
         )
-        self.widgets["api_settings"]["llama_cpp"]["model"] = QLineEdit()
-        layout.addRow("Model:", self.widgets["api_settings"]["llama_cpp"]["model"])
-        self.widgets["api_settings"]["llama_cpp"]["tokenizer_model"] = QLineEdit()
-        layout.addRow(
-            "Tokenizer Model:",
-            self.widgets["api_settings"]["llama_cpp"]["tokenizer_model"],
+        self.widgets["api_settings"]["credentials_file"].editingFinished.connect(
+            self._update_credential_status
         )
-        self.widgets["api_settings"]["llama_cpp"]["temperature"] = QDoubleSpinBox()
-        layout.addRow(
-            "Temperature:", self.widgets["api_settings"]["llama_cpp"]["temperature"]
-        )
-        self.widgets["api_settings"]["llama_cpp"]["context_window_size"] = QSpinBox()
-        self.widgets["api_settings"]["llama_cpp"]["context_window_size"].setMaximum(
-            999999
-        )
-        layout.addRow(
-            "Context Window:",
-            self.widgets["api_settings"]["llama_cpp"]["context_window_size"],
-        )
-        self.widgets["api_settings"]["llama_cpp"]["disable_reasoning"] = QCheckBox()
-        layout.addRow(
-            "Disable Reasoning:",
-            self.widgets["api_settings"]["llama_cpp"]["disable_reasoning"],
-        )
-        return group
+
+    def _current_api_config(self) -> dict:
+        """Builds a minimal config dict for credential-store lookups from the GUI."""
+        return {
+            "api_settings": {
+                "credentials_file": self.widgets["api_settings"][
+                    "credentials_file"
+                ].text()
+            }
+        }
+
+    def _update_credential_status(self):
+        """Refreshes the live credential status label for the selected provider."""
+        provider = self.widgets["api_settings"]["provider"].currentText()
+        try:
+            store = get_credential_store(self._current_api_config())
+            has_key = bool(store.get(provider))
+        except Exception as e:
+            self.credential_status_label.setText(f"Could not read credentials: {e}")
+            return
+        if has_key:
+            self.credential_status_label.setText(
+                f"A credential is stored for '{provider}'."
+            )
+        elif provider in LOCAL_COMPAT_PROVIDERS:
+            self.credential_status_label.setText(
+                f"No key stored for '{provider}' (optional for local servers)."
+            )
+        else:
+            self.credential_status_label.setText(
+                f"No credential stored for '{provider}'."
+            )
+
+    def _save_provider_api_key(self):
+        """Stores the entered API key for the selected provider in the credentials file."""
+        provider = self.widgets["api_settings"]["provider"].currentText()
+        api_key = self.widgets["api_settings"]["api_key_input"].text().strip()
+        if not api_key:
+            self.log_text_area.append("No API key entered; nothing saved.")
+            return
+        try:
+            get_credential_store(self._current_api_config()).set(provider, api_key)
+            self.widgets["api_settings"]["api_key_input"].clear()
+            self.log_text_area.append(
+                f"Saved API key for provider '{provider}' to the credentials file."
+            )
+        except Exception as e:
+            self.log_text_area.append(f"Error saving API key: {e}")
+        self._update_credential_status()
+
+    def _delete_provider_api_key(self):
+        """Deletes the stored API key for the selected provider."""
+        provider = self.widgets["api_settings"]["provider"].currentText()
+        try:
+            get_credential_store(self._current_api_config()).delete(provider)
+            self.widgets["api_settings"]["api_key_input"].clear()
+            self.log_text_area.append(
+                f"Deleted stored API key for provider '{provider}'."
+            )
+        except Exception as e:
+            self.log_text_area.append(f"Error deleting API key: {e}")
+        self._update_credential_status()
 
     def _create_style_tab(self):
         tab = QWidget()
@@ -358,19 +458,41 @@ class MainWindow(QMainWindow):
 
         # API Settings
         api_settings = self.config.get("api_settings", {})
+        available_providers = get_available_provider_names()
         current_provider = api_settings.get("provider", "llama_cpp")
-        if current_provider not in ["llama_cpp"]:
+        if current_provider not in available_providers:
             current_provider = "llama_cpp"
         self.widgets["api_settings"]["provider"].setCurrentText(current_provider)
-        for provider in ["llama_cpp"]:
-            provider_settings = api_settings.get(provider, {})
-            for key, widget in self.widgets["api_settings"][provider].items():
-                value = provider_settings.get(key)
-                if value is not None:
-                    if isinstance(widget, QLineEdit):
-                        widget.setText(str(value))
-                    else:
-                        widget.setValue(value)
+        for key in (
+            "model",
+            "base_url",
+            "credentials_file",
+        ):
+            value = api_settings.get(key)
+            if value is not None:
+                self.widgets["api_settings"][key].setText(str(value))
+        thinking_level = str(api_settings.get("thinking_level") or "")
+        if thinking_level in THINKING_LEVEL_CHOICES:
+            self.widgets["api_settings"]["thinking_level"].setCurrentText(
+                thinking_level
+            )
+        thinking_format = str(api_settings.get("thinking_format") or "")
+        if thinking_format in THINKING_FORMAT_CHOICES:
+            self.widgets["api_settings"]["thinking_format"].setCurrentText(
+                thinking_format
+            )
+        self.widgets["api_settings"]["max_tokens"].setValue(
+            int(api_settings.get("max_tokens") or 0)
+        )
+        self.widgets["api_settings"]["max_turns"].setValue(
+            int(api_settings.get("max_turns") or 8)
+        )
+        self.widgets["api_settings"]["enable_scratchpad_tools"].setChecked(
+            bool(api_settings.get("enable_scratchpad_tools", True))
+        )
+        self.widgets["api_settings"]["timeout_seconds"].setValue(
+            int(api_settings.get("timeout_seconds") or 180)
+        )
 
         self.widgets["api_settings"]["base_cache_dir"].setText(
             api_settings.get("base_cache_dir", "output/api_cache")
@@ -384,6 +506,7 @@ class MainWindow(QMainWindow):
         self.widgets["api_settings"]["default_retry_delay_seconds"].setValue(
             api_settings.get("default_retry_delay_seconds", 30)
         )
+        self._update_credential_status()
 
         # Style Params
         style_params = self.config.get("style_params", {})
@@ -435,20 +558,33 @@ class MainWindow(QMainWindow):
                 self.config["generation_params"][key] = widget.currentText()
 
         # API Settings
-        api_settings = self.config["api_settings"]
+        api_settings = self.config.setdefault("api_settings", {})
         api_settings["provider"] = self.widgets["api_settings"][
             "provider"
         ].currentText()
-        for provider in ["llama_cpp"]:
-            if provider not in api_settings:
-                api_settings[provider] = {}
-            for key, widget in self.widgets["api_settings"][provider].items():
-                if isinstance(widget, QLineEdit):
-                    api_settings[provider][key] = widget.text()
-                elif isinstance(widget, QCheckBox):
-                    api_settings[provider][key] = widget.isChecked()
-                else:
-                    api_settings[provider][key] = widget.value()
+        for key in (
+            "model",
+            "base_url",
+            "thinking_level",
+            "thinking_format",
+            "credentials_file",
+        ):
+            api_settings[key] = self.widgets["api_settings"][key].text().strip()
+        max_tokens = self.widgets["api_settings"]["max_tokens"].value()
+        if max_tokens > 0:
+            api_settings["max_tokens"] = max_tokens
+        else:
+            api_settings.pop("max_tokens", None)
+        api_settings["max_turns"] = self.widgets["api_settings"]["max_turns"].value()
+        api_settings["enable_scratchpad_tools"] = self.widgets["api_settings"][
+            "enable_scratchpad_tools"
+        ].isChecked()
+        api_settings["timeout_seconds"] = self.widgets["api_settings"][
+            "timeout_seconds"
+        ].value()
+        # Remove legacy nested provider blocks if present
+        api_settings.pop("llama_cpp", None)
+        api_settings.pop("llama.cpp", None)
 
         api_settings["base_cache_dir"] = self.widgets["api_settings"][
             "base_cache_dir"

@@ -22,24 +22,20 @@ generation_params:
   generate_character_list: false
 api_settings:
   provider: llama_cpp
+  model: qwen4:Q8
+  credentials_file: tau_credentials.json
+  base_url: http://localhost:11434/v1
+  thinking_level: low
+  thinking_format: qwen-chat-template
+  # max_tokens: 16384
+  max_turns: 8
+  enable_scratchpad_tools: true
+  timeout_seconds: 180
   default_max_retries: 10
-  default_retry_delay_seconds: 30
+  default_retry_delay_seconds: 5
+  terminate_on_api_failure: false
   base_cache_dir: output/api_cache
   base_scratchpad_dir: output/scratchpad
-  llama_cpp:
-    base_url: http://localhost:11434
-    max_retries: 20
-    retry_delay_seconds: 1
-    request_timeout_seconds: 180
-    # Model and generation parameters (configured directly in llama.cpp)
-    model: gemma4:26B
-    tokenizer_model: google/gemma-4-e2b-it
-    # temperature: 0.8
-    # context_window_size: 4096
-    # disable_reasoning: false
-    # llm_options:
-    #   temperature: 0.8
-    #   n_predict: -1
 style_params:
   font_name: Cambria
   font_size: 11.0

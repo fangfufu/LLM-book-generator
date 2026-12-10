@@ -1,23 +1,34 @@
+"""
+LLM API interaction layer built on the Tau (`tau-ai`) agent framework.
+
+Sends prompts through ``tau_agent.AgentHarness``, which supports single-turn
+generation (``tools=[]``) and multi-turn agentic runs with custom
+``AgentTool``s. Token usage is reported natively by the provider ``Usage``
+objects; client-side token counting is no longer needed.
+"""
+
+import asyncio
 import hashlib
 import json
 import logging
-import os
 import pathlib
 import re
 import sys
 import time
 
-import requests
-from dotenv import load_dotenv
-from transformers import AutoTokenizer
+from tau_agent.events import (
+    MessageEndEvent,
+    MessageUpdateEvent,
+    ToolExecutionEndEvent,
+    ToolExecutionStartEvent,
+)
+from tau_agent.harness import AgentHarness, AgentHarnessConfig
+from tau_agent.messages import AssistantMessage
+from tau_agent.tools import AgentTool
+from tau_ai.events import TextDeltaEvent, ThinkingDeltaEvent
 
+from src.llm.provider import build_model_provider, get_configured_model_name
 from src.utils import sanitize_filename
-
-
-def setup_environment():
-    """Loads environment variables from .env file."""
-    load_dotenv()
-    logging.info("Environment variables loaded.")
 
 
 # --- Caching Mechanism ---
@@ -82,6 +93,9 @@ def _clean_response_text(text, strip_thinking=True):
     """
     Cleans generated text by stripping leaked special tokens and optionally reasoning/thinking blocks.
 
+    Defensive cleanup for local models that may emit stray <think></think> blocks
+    or chat-template channel tokens inside ``TextDeltaEvent`` text.
+
     Args:
         text (str): The raw text from the LLM.
         strip_thinking (bool): Whether to strip <think>...</think> blocks.
@@ -112,497 +126,235 @@ def _clean_response_text(text, strip_thinking=True):
     return cleaned
 
 
-class StreamThoughtParser:
+def _summarize_tool_args(args) -> str:
+    """Returns a concise one-line summary of tool call arguments for logging."""
+    if not args:
+        return "{}"
+    try:
+        parts = []
+        for key, value in list(args.items())[:6]:
+            text = str(value)
+            if len(text) > 80:
+                text = text[:77] + "..."
+            parts.append(f"{key}={text!r}")
+        suffix = ", ..." if len(args) > 6 else ""
+        return "{" + ", ".join(parts) + "}" + suffix
+    except Exception:
+        return "<unprintable args>"
+
+
+def _result_text_length(result) -> int:
+    """Returns the total text length of an ``AgentToolResult``."""
+    try:
+        return sum(
+            len(block.text) for block in result.content if hasattr(block, "text")
+        )
+    except Exception:
+        return 0
+
+
+async def _run_tau_agent_async(
+    prompt: str,
+    config: dict,
+    *,
+    system_prompt: str = "",
+    tools: list[AgentTool] | None = None,
+    max_turns: int | None = None,
+    provider_override=None,
+):
     """
-    Parses a stream of text chunks to separate inline <think>...</think>
-    or channel-based reasoning blocks from response text in real-time.
-    """
+    Runs a single prompt through ``tau_agent.AgentHarness`` and returns the
+    cleaned final assistant text (or ``None`` when empty).
 
-    def __init__(self):
-        self.in_think_block = False
-        self.pending_tag = ""
-        self._current_end_tag = None
-
-    def process_chunk(self, chunk_text):
-        """
-        Takes raw text and yields tuples of (is_thinking: bool, text: str).
-        """
-        if not chunk_text:
-            return []
-
-        text = self.pending_tag + chunk_text
-        self.pending_tag = ""
-        results = []
-
-        while text:
-            if not self.in_think_block:
-                m = re.search(r"(<think>|<\|channel\|?>thought)", text, re.IGNORECASE)
-                if m:
-                    idx = m.start()
-                    before = text[:idx]
-                    if before:
-                        results.append((False, before))
-                    self.in_think_block = True
-                    matched_tag = m.group(1).lower()
-                    if "<think>" in matched_tag:
-                        self._current_end_tag = "</think>"
-                    else:
-                        self._current_end_tag = "<channel|>"
-                    text = text[m.end() :]
-                else:
-                    match = re.search(r"(<[a-zA-Z0-9_|/-]*)$", text)
-                    if match and len(match.group(1)) <= 25:
-                        before = text[: match.start()]
-                        self.pending_tag = text[match.start() :]
-                        if before:
-                            results.append((False, before))
-                        break
-                    else:
-                        results.append((False, text))
-                        break
-            else:
-                end_pattern = (
-                    r"(</think>|<\|?channel\|?>)"
-                    if not self._current_end_tag
-                    else (
-                        re.escape(self._current_end_tag) + r"|</think>|<\|?channel\|?>"
-                    )
-                )
-                m = re.search(end_pattern, text, re.IGNORECASE)
-                if m:
-                    idx = m.start()
-                    before = text[:idx]
-                    if before:
-                        results.append((True, before))
-                    self.in_think_block = False
-                    self._current_end_tag = None
-                    text = text[m.end() :]
-                else:
-                    match = re.search(r"(<[a-zA-Z0-9_|/-]*)$", text)
-                    if match and len(match.group(1)) <= 25:
-                        before = text[: match.start()]
-                        self.pending_tag = text[match.start() :]
-                        if before:
-                            results.append((True, before))
-                        break
-                    else:
-                        results.append((True, text))
-                        break
-
-        return results
-
-    def finalize(self):
-        """Flushes any pending partial tag text."""
-        if self.pending_tag:
-            res = [(self.in_think_block, self.pending_tag)]
-            self.pending_tag = ""
-            return res
-        return []
-
-
-def _call_llama_cpp_api_internal(prompt, config, cache_prefix=None):
-    """
-    Internal function to call the llama.cpp API.
-    Assumes caching is handled by the caller.
+    Streams thinking and text deltas to stdout when ``verbose_debug`` is
+    enabled, logs tool executions, and records native token ``Usage``.
 
     Args:
-        prompt (str): The prompt to send to the API.
-        config (dict): The application configuration.
-        cache_prefix (str, optional): Contextual prefix, caching is external.
+        prompt: The user prompt.
+        config: The application configuration.
+        system_prompt: Optional system prompt for the agent harness.
+        tools: Optional list of ``AgentTool``s for agentic multi-turn runs.
+        max_turns: Optional maximum number of agent turns.
+        provider_override: Optional pre-built ``ModelProvider``, helpful for
+            unit tests injecting ``tau_ai.FakeProvider``. The model name is
+            still resolved from the configuration.
+    """
+    verbose_debug = bool(config.get("debug_options", {}).get("verbose_debug", False))
+
+    owns_provider = provider_override is None
+    model = get_configured_model_name(config)
+    if owns_provider:
+        provider, model = build_model_provider(config)
+    else:
+        provider = provider_override
+
+    try:
+        harness = AgentHarness(
+            AgentHarnessConfig(
+                provider=provider,
+                model=model,
+                system=system_prompt,
+                tools=list(tools or []),
+                max_turns=max_turns,
+            )
+        )
+
+        last_assistant_message: AssistantMessage | None = None
+        reasoning_parts: list[str] = []
+        stream_section = None
+
+        async for event in harness.prompt(prompt):
+            if isinstance(event, MessageUpdateEvent):
+                inner_event = event.assistant_message_event
+                if isinstance(inner_event, ThinkingDeltaEvent):
+                    reasoning_parts.append(inner_event.delta)
+                    if verbose_debug:
+                        if stream_section != "thinking":
+                            print("\n[Thinking] ", end="", flush=True)
+                            stream_section = "thinking"
+                        print(inner_event.delta, end="", flush=True)
+                elif isinstance(inner_event, TextDeltaEvent):
+                    if verbose_debug:
+                        if stream_section != "response":
+                            print("\n[Response] ", end="", flush=True)
+                            stream_section = "response"
+                        print(inner_event.delta, end="", flush=True)
+            elif isinstance(event, ToolExecutionStartEvent):
+                logging.info(
+                    f"Tool call started: {event.tool_name} "
+                    f"(args: {_summarize_tool_args(event.args)})"
+                )
+                if verbose_debug:
+                    stream_section = None
+            elif isinstance(event, ToolExecutionEndEvent):
+                status = "error" if event.is_error else "completed"
+                logging.info(
+                    f"Tool call {status}: {event.tool_name} "
+                    f"(result: {_result_text_length(event.result)} chars)"
+                )
+            elif isinstance(event, MessageEndEvent):
+                if isinstance(event.message, AssistantMessage):
+                    message = event.message
+                    usage = message.usage
+                    logging.info(
+                        f"Assistant message finished (stop_reason='{message.stop_reason}'). "
+                        f"Token usage: input={usage.input}, output={usage.output}, "
+                        f"reasoning={usage.reasoning}, total={usage.total_tokens}, "
+                        f"cost=${usage.cost.total:.6f}."
+                    )
+                    if message.timing is not None:
+                        logging.info(
+                            f"Response timing: first output in "
+                            f"{message.timing.time_to_first_output_ms} ms, "
+                            f"total {message.timing.total_duration_ms} ms."
+                        )
+                    if message.stop_reason == "error":
+                        if verbose_debug:
+                            print("\n--- End Stream (Error) ---")
+                        raise RuntimeError(
+                            message.error_message
+                            or "Assistant message ended with an error."
+                        )
+                    last_assistant_message = message
+
+        if verbose_debug:
+            print("\n--- End Stream (Done) ---")
+
+        reasoning_text = "".join(reasoning_parts).strip()
+        if reasoning_text:
+            logging.info(f"Reasoning process captured ({len(reasoning_text)} chars).")
+            logging.debug(f"Reasoning text:\n{reasoning_text}")
+
+        final_text = last_assistant_message.text if last_assistant_message else ""
+        cleaned = _clean_response_text(final_text, strip_thinking=True)
+        return cleaned if cleaned else None
+    finally:
+        if owns_provider:
+            # Real Tau providers own an HTTP client; test doubles like
+            # tau_ai.FakeProvider may not implement aclose() at all.
+            aclose = getattr(provider, "aclose", None)
+            if aclose is not None:
+                await aclose()
+
+
+def call_llm_api(
+    prompt,
+    config,
+    cache_prefix=None,
+    *,
+    system_prompt="",
+    tools=None,
+    max_turns=None,
+    use_cache=True,
+):
+    """
+    Calls the configured LLM via the Tau agent harness, with optional caching.
+
+    The SHA-256 prompt cache is only used for single-turn calls (``use_cache``
+    is ``True`` and no ``tools`` are provided). Agentic tool runs always hit
+    the live provider.
+
+    Args:
+        prompt: The prompt text.
+        config: The application configuration.
+        cache_prefix: Optional contextual cache prefix.
+        system_prompt: Optional system prompt for the agent harness.
+        tools: Optional ``AgentTool`` list enabling multi-turn agentic runs.
+        max_turns: Optional agent turn limit; defaults to
+            ``api_settings.max_turns`` (8) when tools are provided.
+        use_cache: When ``False``, bypasses the prompt cache entirely.
 
     Returns:
-        str or None: The API response text, or None if an error occurred.
+        str or None: The response text, or ``None`` if generation failed.
     """
-    api_settings_conf = config.get("api_settings", {})
-    llama_cpp_config = api_settings_conf.get(
-        "llama_cpp", api_settings_conf.get("llama.cpp", {})
-    )
-
-    default_max_retries = api_settings_conf.get("default_max_retries", 3)
-    default_retry_delay = api_settings_conf.get("default_retry_delay_seconds", 5)
-
-    base_url = llama_cpp_config.get("base_url", "http://localhost:8080")
-    model_name = llama_cpp_config.get("model", None)
-    model_display = model_name or "default"
-    tokenizer_model_name = llama_cpp_config.get("tokenizer_model", None)
-
-    max_retries = int(llama_cpp_config.get("max_retries", default_max_retries))
-    retry_delay = int(llama_cpp_config.get("retry_delay_seconds", default_retry_delay))
-    request_timeout = int(llama_cpp_config.get("request_timeout_seconds", 120))
-
-    endpoint = llama_cpp_config.get("endpoint")
-    if endpoint:
-        api_url = f"{base_url.rstrip('/')}/{endpoint.lstrip('/')}"
-    elif base_url.rstrip("/").endswith("/chat/completions") or base_url.rstrip(
-        "/"
-    ).endswith("/completion"):
-        api_url = base_url
-    elif base_url.rstrip("/").endswith("/v1"):
-        api_url = f"{base_url.rstrip('/')}/chat/completions"
-    else:
-        api_url = f"{base_url.rstrip('/')}/v1/chat/completions"
-
-    is_chat_endpoint = "chat/completions" in api_url
-
-    verbose_debug = config.get("debug_options", {}).get("verbose_debug", False)
-    stream_llama_cpp = verbose_debug
-
-    if is_chat_endpoint:
-        payload = {
-            "messages": [{"role": "user", "content": prompt}],
-            "stream": stream_llama_cpp,
-        }
-    else:
-        payload = {
-            "prompt": prompt,
-            "stream": stream_llama_cpp,
-        }
-    if model_name:
-        payload["model"] = model_name
-
-    # Get all llm_options from the config
-    llm_options = llama_cpp_config.get("llm_options", {})
-    if llm_options:
-        logging.info(f"Applying llama.cpp llm_options: {llm_options}")
-        for key, value in llm_options.items():
-            if value is not None:
-                payload[key] = value
-                logging.debug(f"Set llama.cpp option '{key}': {value}")
-
-    # Check for standalone temperature if not in llm_options
-    if "temperature" not in payload and "temperature" in llama_cpp_config:
-        payload["temperature"] = float(llama_cpp_config["temperature"])
-
-    # Handle standalone context_window_size / n_ctx
-    if "n_ctx" not in payload and "context_window_size" in llama_cpp_config:
-        context_window_size = llama_cpp_config.get("context_window_size")
-        if context_window_size:
-            try:
-                payload["n_ctx"] = int(context_window_size)
-            except (ValueError, TypeError):
-                logging.error(
-                    f"Invalid 'context_window_size' value: {context_window_size}. It must be an integer. Ignoring."
-                )
-
-    disable_reasoning = bool(llama_cpp_config.get("disable_reasoning", False))
-    if disable_reasoning:
-        if "reasoning_budget" not in payload:
-            payload["reasoning_budget"] = 0
-        if "chat_template_kwargs" not in payload:
-            payload["chat_template_kwargs"] = {"enable_thinking": False}
-        elif (
-            isinstance(payload["chat_template_kwargs"], dict)
-            and "enable_thinking" not in payload["chat_template_kwargs"]
-        ):
-            payload["chat_template_kwargs"]["enable_thinking"] = False
-
-    if verbose_debug:
-        logging.info(f"llama.cpp API Prompt for model '{model_display}':\n{prompt}")
-
-    # Attempt token counting: first via llama.cpp /tokenize endpoint, then fall back to AutoTokenizer
-    token_counted = False
-    try:
-        tokenize_url = f"{base_url.rstrip('/')}/tokenize"
-        tok_payload = {"content": prompt}
-        if model_name:
-            tok_payload["model"] = model_name
-        tok_res = requests.post(
-            tokenize_url,
-            headers={"Content-Type": "application/json"},
-            json=tok_payload,
-            timeout=5,
-        )
-        if tok_res.status_code == 200:
-            tok_data = tok_res.json()
-            tokens = tok_data.get("tokens", [])
-            logging.info(
-                f"llama.cpp server-side token count for prompt (model: '{model_display}'): {len(tokens)} tokens."
-            )
-            token_counted = True
-    except Exception as e_tok:
-        logging.debug(f"llama.cpp server-side tokenize request failed: {e_tok}")
-
-    if not token_counted and tokenizer_model_name:
-        try:
-            logging.debug(
-                f"Loading tokenizer: {tokenizer_model_name} for llama.cpp prompt token count."
-            )
-            hugging_face_token = os.getenv("HF_TOKEN")
-            tokenizer = AutoTokenizer.from_pretrained(
-                tokenizer_model_name, token=hugging_face_token
-            )
-            token_ids = tokenizer.encode(prompt)
-            num_tokens = len(token_ids)
-            logging.info(
-                f"llama.cpp client-side token count for prompt (tokenizer: '{tokenizer_model_name}', model: '{model_display}'): {num_tokens} tokens."
-            )
-        except Exception as e_token_llamacpp:
-            logging.error(
-                f"Could not count tokens for llama.cpp prompt using tokenizer '{tokenizer_model_name}' (model: '{model_display}'): {e_token_llamacpp}",
-                exc_info=True,
-            )
-
-    for attempt in range(max_retries):
-        try:
-            response = requests.post(
-                api_url,
-                headers={"Content-Type": "application/json"},
-                json=payload,
-                timeout=request_timeout,
-                stream=stream_llama_cpp,
-            )
-            response.raise_for_status()
-
-            if stream_llama_cpp:
-                logging.info(
-                    f"Streaming llama.cpp response for model '{model_display}':"
-                )
-                full_response_text_parts = []
-                full_reasoning_parts = []
-                thought_parser = StreamThoughtParser()
-                stream_section = None
-                print(f"\n--- llama.cpp Stream ({model_display}) ---")
-                for line in response.iter_lines():
-                    if line:
-                        decoded_line = (
-                            line.decode("utf-8") if isinstance(line, bytes) else line
-                        )
-                        if decoded_line.startswith("data: "):
-                            json_str = decoded_line[6:].strip()
-                        elif decoded_line.startswith("data:"):
-                            json_str = decoded_line[5:].strip()
-                        else:
-                            json_str = decoded_line.strip()
-
-                        if json_str == "[DONE]":
-                            break
-
-                        try:
-                            chunk = json.loads(json_str)
-                            if "error" in chunk:
-                                logging.error(
-                                    f"llama.cpp API error during stream for model '{model_display}': {chunk['error']}"
-                                )
-                                print("\n--- End llama.cpp Stream (Error) ---")
-                                return None
-
-                            # 1. Process separate reasoning fields (OpenAI reasoning_content or llama.cpp thinking)
-                            reasoning_part = ""
-                            if "thinking" in chunk:
-                                reasoning_part = chunk.get("thinking", "")
-                            elif chunk.get("choices"):
-                                choice = chunk["choices"][0]
-                                if "delta" in choice:
-                                    reasoning_part = (
-                                        choice["delta"].get("reasoning_content")
-                                        or choice["delta"].get("reasoning")
-                                        or ""
-                                    )
-
-                            if reasoning_part:
-                                full_reasoning_parts.append(reasoning_part)
-                                if stream_section != "thinking":
-                                    print("\n[Thinking] ", end="", flush=True)
-                                    stream_section = "thinking"
-                                print(reasoning_part, end="", flush=True)
-
-                            # 2. Process content chunks (which may contain inline <think> tags)
-                            raw_content_part = ""
-                            if "content" in chunk:
-                                raw_content_part = chunk.get("content", "")
-                            elif chunk.get("choices"):
-                                choice = chunk["choices"][0]
-                                if "text" in choice:
-                                    raw_content_part = choice.get("text", "")
-                                elif "delta" in choice and "content" in choice["delta"]:
-                                    raw_content_part = (
-                                        choice["delta"].get("content") or ""
-                                    )
-                            elif "response" in chunk:
-                                raw_content_part = chunk.get("response", "")
-
-                            if raw_content_part:
-                                segments = thought_parser.process_chunk(
-                                    raw_content_part
-                                )
-                                for is_thinking, segment in segments:
-                                    if is_thinking:
-                                        full_reasoning_parts.append(segment)
-                                        if stream_section != "thinking":
-                                            print("\n[Thinking] ", end="", flush=True)
-                                            stream_section = "thinking"
-                                        print(segment, end="", flush=True)
-                                    else:
-                                        full_response_text_parts.append(segment)
-                                        if stream_section != "response":
-                                            print("\n[Response] ", end="", flush=True)
-                                            stream_section = "response"
-                                        print(segment, end="", flush=True)
-
-                            is_done = chunk.get("stop", False) or (
-                                "choices" in chunk
-                                and chunk["choices"]
-                                and chunk["choices"][0].get("finish_reason") is not None
-                            )
-                            if is_done:
-                                for is_thinking, segment in thought_parser.finalize():
-                                    if is_thinking:
-                                        full_reasoning_parts.append(segment)
-                                    else:
-                                        full_response_text_parts.append(segment)
-
-                                print("\n--- End llama.cpp Stream (Done) ---")
-                                logging.info(
-                                    f"llama.cpp API stream completed for model '{model_display}'."
-                                )
-                                full_reasoning_text = "".join(
-                                    full_reasoning_parts
-                                ).strip()
-                                if full_reasoning_text:
-                                    logging.info(
-                                        f"llama.cpp API reasoning process captured ({len(full_reasoning_text)} chars)."
-                                    )
-                                    logging.debug(
-                                        f"Reasoning text:\n{full_reasoning_text}"
-                                    )
-
-                                final_text = "".join(full_response_text_parts)
-                                return _clean_response_text(
-                                    final_text, strip_thinking=True
-                                )
-                        except json.JSONDecodeError:
-                            logging.error(
-                                f"Error decoding JSON chunk from llama.cpp stream: {decoded_line}"
-                            )
-                            print("\n--- End llama.cpp Stream (JSON Error) ---")
-                            return None
-
-                for is_thinking, segment in thought_parser.finalize():
-                    if is_thinking:
-                        full_reasoning_parts.append(segment)
-                    else:
-                        full_response_text_parts.append(segment)
-
-                print("\n--- End llama.cpp Stream (Done) ---")
-                full_reasoning_text = "".join(full_reasoning_parts).strip()
-                if full_reasoning_text:
-                    logging.info(
-                        f"llama.cpp API reasoning process captured ({len(full_reasoning_text)} chars)."
-                    )
-                    logging.debug(f"Reasoning text:\n{full_reasoning_text}")
-
-                final_text = "".join(full_response_text_parts)
-                return (
-                    _clean_response_text(final_text, strip_thinking=True)
-                    if full_response_text_parts
-                    else None
-                )
-            else:  # Not streaming
-                response_data = response.json()
-                if "error" in response_data:
-                    logging.error(
-                        f"llama.cpp API error for model '{model_display}': {response_data['error']}"
-                    )
-                    return None
-
-                response_text = None
-                if "content" in response_data:
-                    response_text = response_data["content"]
-                elif response_data.get("choices"):
-                    choice = response_data["choices"][0]
-                    if "text" in choice:
-                        response_text = choice.get("text")
-                    elif "message" in choice and "content" in choice["message"]:
-                        response_text = choice["message"].get("content")
-                elif "response" in response_data:
-                    response_text = response_data["response"]
-
-                reasoning_text = None
-                if response_data.get("choices"):
-                    choice = response_data["choices"][0]
-                    if "message" in choice:
-                        reasoning_text = choice["message"].get(
-                            "reasoning_content"
-                        ) or choice["message"].get("reasoning")
-                elif "thinking" in response_data:
-                    reasoning_text = response_data.get("thinking")
-
-                if response_text:
-                    inline_thoughts = re.findall(
-                        r"(?is)<think>(.*?)</think>", response_text
-                    )
-                    if inline_thoughts:
-                        combined_inline = "\n".join(
-                            t.strip() for t in inline_thoughts if t.strip()
-                        )
-                        if reasoning_text:
-                            reasoning_text = f"{reasoning_text}\n{combined_inline}"
-                        else:
-                            reasoning_text = combined_inline
-
-                if reasoning_text:
-                    logging.info(
-                        f"llama.cpp API reasoning process captured for model '{model_display}' ({len(reasoning_text)} chars)."
-                    )
-                    logging.debug(f"Reasoning text:\n{reasoning_text}")
-
-                if response_text is not None:
-                    logging.info(
-                        f"llama.cpp API call successful for model '{model_display}'."
-                    )
-                    return _clean_response_text(response_text, strip_thinking=True)
-                else:
-                    logging.error(
-                        f"llama.cpp API response for model '{model_display}' did not contain expected content key. Attempt {attempt + 1}/{max_retries}. Data: {response_data}"
-                    )
-
-        except requests.exceptions.HTTPError as e:
-            logging.error(
-                f"llama.cpp API call (model '{model_display}') attempt {attempt + 1} failed with HTTPError: {e}. Status: {e.response.status_code if e.response is not None else 'unknown'}",
-                exc_info=True,
-            )
-        except requests.exceptions.RequestException as e:
-            logging.error(
-                f"llama.cpp API call (model '{model_display}') attempt {attempt + 1} failed: {e}",
-                exc_info=True,
-            )
-
-        if attempt < max_retries - 1:
-            logging.info(f"Retrying llama.cpp API call in {retry_delay} seconds...")
-            time.sleep(retry_delay)
-        else:
-            logging.error(
-                f"llama.cpp API call for model '{model_display}' failed after {max_retries} attempts."
-            )
-            if api_settings_conf.get("terminate_on_api_failure", False):
-                logging.critical("Terminating program due to repeated API failures.")
-                sys.exit(1)
-            return None
-    return None
-
-
-def call_llm_api(prompt, config, cache_prefix=None):
-    """
-    Calls the configured LLM API (llama.cpp), using caching.
-    """
-    cache_dir = config.get("cache_dir", "api_cache")
-    cached_response = load_from_cache(prompt, cache_dir, cache_prefix)
-    if cached_response is not None:
-        return cached_response
-
     api_settings = config.get("api_settings", {})
-    api_provider = api_settings.get("provider", "llama_cpp")
-    logging.info(
-        f"Calling {api_provider.upper()} API... (Cache Prefix: {cache_prefix or 'None'})"
-    )
+    cache_dir = config.get("cache_dir", "api_cache")
 
-    if api_provider in ("llama_cpp", "llama.cpp"):
-        response_text = _call_llama_cpp_api_internal(prompt, config, cache_prefix)
-    else:
-        logging.error(f"Unsupported API provider: {api_provider}")
-        return None
+    cache_enabled = bool(use_cache) and not tools
+    if cache_enabled:
+        cached_response = load_from_cache(prompt, cache_dir, cache_prefix)
+        if cached_response is not None:
+            return cached_response
 
-    if response_text is not None:
-        save_to_cache(prompt, response_text, cache_dir, cache_prefix)
+    default_max_retries = max(1, int(api_settings.get("default_max_retries", 3)))
+    retry_delay = int(api_settings.get("default_retry_delay_seconds", 5))
+    terminate_on_failure = bool(api_settings.get("terminate_on_api_failure", False))
 
-    return response_text
+    effective_max_turns = max_turns
+    if tools and effective_max_turns is None:
+        effective_max_turns = int(api_settings.get("max_turns", 8))
+
+    for attempt in range(default_max_retries):
+        try:
+            response_text = asyncio.run(
+                _run_tau_agent_async(
+                    prompt,
+                    config,
+                    system_prompt=system_prompt,
+                    tools=tools,
+                    max_turns=effective_max_turns,
+                )
+            )
+            if response_text:
+                if cache_enabled:
+                    save_to_cache(prompt, response_text, cache_dir, cache_prefix)
+                return response_text
+            logging.error(
+                f"API call attempt {attempt + 1}/{default_max_retries} returned an "
+                f"empty response."
+            )
+        except Exception as e:
+            logging.error(
+                f"API call attempt {attempt + 1}/{default_max_retries} failed: {e}",
+                exc_info=True,
+            )
+
+        if attempt < default_max_retries - 1:
+            logging.info(f"Retrying API call in {retry_delay} seconds...")
+            time.sleep(retry_delay)
+
+    logging.error(f"API call failed after {default_max_retries} attempts.")
+    if terminate_on_failure:
+        logging.critical("Terminating program due to repeated API failures.")
+        sys.exit(1)
+    return None

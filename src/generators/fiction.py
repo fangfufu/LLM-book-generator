@@ -6,11 +6,24 @@ import logging
 import re
 
 from src.generators.scratchpad import (
+    detect_relevant_entities,
+    load_specific_character_notes,
+    load_specific_location_notes,
     normalize_location_key,
     title_case_location_name,
 )
 from src.llm import call_llm_api
+from src.llm.tools import create_scratchpad_read_tools
 from src.utils import sanitize_filename
+
+FICTION_WRITER_SYSTEM_PROMPT = (
+    "You are a celebrated novelist writing a coherent, gripping novel in "
+    "British English. Before writing, you use the available scratchpad tools "
+    "to look up character dossiers, location notes, and prior chapter "
+    "summaries so every chapter stays consistent with the established story, "
+    "personalities, and settings. You follow the user's chapter instructions "
+    "exactly and output only polished chapter prose."
+)
 
 
 def generate_overall_story(config, writing_tone=""):
@@ -109,7 +122,7 @@ Output in British English.
         return None
 
 
-def generate_fiction_chapter_pass1(
+def generate_fiction_chapter(
     config,
     previous_chapters_summary,
     chapter_title,
@@ -118,19 +131,27 @@ def generate_fiction_chapter_pass1(
     location_summary="",
     writing_tone="",
     chapter_num=1,
+    scratchpad_dir=None,
 ):
     """
-    Pass 1: Generates the initial draft of a fiction chapter using short summaries
-    of characters and locations.
+    Generates the content of a single fiction chapter in one pass.
+
+    When ``scratchpad_dir`` is provided and
+    ``api_settings.enable_scratchpad_tools`` is enabled, runs a single
+    agentic Tau harness session equipped with read-only scratchpad
+    ``AgentTool``s so the model can query character dossiers, location notes,
+    and prior chapter summaries on demand before writing. Otherwise, falls
+    back to a single-turn prompt with statically injected character/location
+    context (and, when a scratchpad exists, specific detected entity notes).
     """
-    logging.info(
-        f"Generating Pass 1 (Draft) for Chapter {chapter_num}: '{chapter_title}'..."
-    )
+    logging.info(f"Generating Chapter {chapter_num}: '{chapter_title}'...")
+    api_settings = config.get("api_settings", {})
+    enable_tools = bool(api_settings.get("enable_scratchpad_tools", True))
 
-    prompt = f"""
-You are a fiction writer. Your task is to write the first draft of a single chapter of a book.
-
-Here is the context for your writing:
+    if scratchpad_dir is not None and enable_tools:
+        read_tools = create_scratchpad_read_tools(scratchpad_dir)
+        prompt = f"""
+Write the next chapter of the novel based on the context below.
 
 --- Summary of Previous Chapters ---
 {previous_chapters_summary}
@@ -151,48 +172,48 @@ Summary: {chapter_summary}
 
 Writing Tone: {writing_tone}
 
-Based on all the context provided, write the full content of the current chapter draft.
+Before writing, use the available tools (read_character_note,
+read_location_note, read_chapter_summary, list_characters, list_locations,
+list_chapter_summaries) to inspect the detailed notes of the characters,
+locations, and previous chapters most relevant to this chapter, so the
+prose stays consistent with their established personalities, histories,
+and settings.
 
-Instructions:
+Then write the full content of this chapter:
 - The chapter must logically and narratively continue from the previous chapter.
 - Write about 2000 words.
 - Avoid repeating the structure and content of the previous chapter.
-- Output *only* the text content for this chapter.
+- Output *only* the text content for this chapter as your final message.
 - Do *not* include the main chapter title in the output itself. Start directly with the chapter's content.
 - Format the output using standard Markdown (paragraphs, lists, bold, italics).
 - Write the entire output in British English.
 """
-    cache_prefix = f"fiction_pass1_ch{chapter_num:02d}_{sanitize_filename(chapter_title, max_length=30)}"
-    content = call_llm_api(prompt, config, cache_prefix=cache_prefix)
+        content = call_llm_api(
+            prompt,
+            config,
+            system_prompt=FICTION_WRITER_SYSTEM_PROMPT,
+            tools=read_tools,
+            use_cache=False,
+        )
+    else:
+        character_notes = ""
+        location_notes = ""
+        if scratchpad_dir is not None:
+            detected_chars, detected_locs = detect_relevant_entities(
+                scratchpad_dir, chapter_title, chapter_summary, ""
+            )
+            logging.info(
+                f"Chapter {chapter_num} statically detected entities: "
+                f"{len(detected_chars)} characters ({', '.join(detected_chars) or 'None'}), "
+                f"{len(detected_locs)} locations ({', '.join(detected_locs) or 'None'})."
+            )
+            character_notes = load_specific_character_notes(
+                scratchpad_dir, detected_chars
+            )
+            location_notes = load_specific_location_notes(scratchpad_dir, detected_locs)
 
-    return (
-        content
-        if content
-        else f"**Content generation failed for Chapter '{chapter_title}' (Pass 1).**"
-    )
-
-
-def generate_fiction_chapter_pass2(
-    config,
-    previous_chapters_summary,
-    chapter_title,
-    chapter_summary,
-    pass1_draft,
-    character_notes="",
-    location_notes="",
-    writing_tone="",
-    chapter_num=1,
-):
-    """
-    Pass 2: Regenerates and enriches the chapter WITHOUT the broad character/location summaries,
-    using the specific character and location notes from the scratchpad and Pass 1's draft.
-    """
-    logging.info(
-        f"Generating Pass 2 (Enriched with Specific Notes) for Chapter {chapter_num}: '{chapter_title}'..."
-    )
-
-    prompt = f"""
-You are a fiction writer. Your task is to rewrite, refine, and deepen a chapter of a book based on detailed character and location notes.
+        prompt = f"""
+You are a fiction writer. Your task is to write a single chapter of a book.
 
 Here is the context for your writing:
 
@@ -205,9 +226,13 @@ Title: {chapter_title}
 Summary: {chapter_summary}
 --- End Current Chapter ---
 
---- First Draft ---
-{pass1_draft}
---- End First Draft ---
+--- Characters Overview ---
+{character_summary}
+--- End Characters Overview ---
+
+--- Locations Overview ---
+{location_summary}
+--- End Locations Overview ---
 
 {character_notes}
 
@@ -215,47 +240,29 @@ Summary: {chapter_summary}
 
 Writing Tone: {writing_tone}
 
+Based on all the context provided, write the full content of the current chapter.
+
 Instructions:
-- Rewrite and expand the chapter content using the detailed character and location notes provided above.
-- Ensure characters behave consistently with their specific personalities, backgrounds, voice, and motivations described in their notes.
-- Ensure locations and environments are vividly depicted with the specific details and atmosphere from their notes.
-- Seamlessly integrate plot events from the first draft while deepening narrative depth, dialogue, sensory details, and emotional resonance.
-- Avoid repeating the structure and content of the previous chapter.
+- The chapter must logically and narratively continue from the previous chapter.
+- Ensure characters behave consistently with their personalities, backgrounds, voice, and motivations.
+- Ensure locations and environments are vividly depicted with their specific details and atmosphere.
 - Write about 2000 words.
+- Avoid repeating the structure and content of the previous chapter.
 - Output *only* the text content for this chapter.
 - Do *not* include the main chapter title in the output itself. Start directly with the chapter's content.
 - Format the output using standard Markdown (paragraphs, lists, bold, italics).
 - Write the entire output in British English.
 """
-    cache_prefix = f"fiction_pass2_ch{chapter_num:02d}_{sanitize_filename(chapter_title, max_length=30)}"
-    content = call_llm_api(prompt, config, cache_prefix=cache_prefix)
+        cache_prefix = (
+            f"fiction_chapter_{chapter_num:02d}_"
+            f"{sanitize_filename(chapter_title, max_length=30)}"
+        )
+        content = call_llm_api(prompt, config, cache_prefix=cache_prefix)
 
     return (
         content
         if content
-        else f"**Content generation failed for Chapter '{chapter_title}' (Pass 2).**"
-    )
-
-
-def generate_fiction_chapter_content(
-    config,
-    previous_chapters_summary,
-    chapter_title,
-    chapter_summary,
-    character_context="",
-    location_context="",
-    writing_tone="",
-):
-    """Generates the content for a single fiction chapter (backward-compatible)."""
-    return generate_fiction_chapter_pass1(
-        config=config,
-        previous_chapters_summary=previous_chapters_summary,
-        chapter_title=chapter_title,
-        chapter_summary=chapter_summary,
-        character_summary=character_context,
-        location_summary=location_context,
-        writing_tone=writing_tone,
-        chapter_num=1,
+        else f"**Content generation failed for Chapter '{chapter_title}'.**"
     )
 
 
@@ -334,90 +341,6 @@ Output in British English.
     else:
         logging.error("Failed to generate location list via API.")
         return None
-
-
-def update_location_list(config, location_list, chapter_content):
-    """
-    Updates the physical location list based on the content of the latest chapter.
-    """
-    logging.info("Updating location list...")
-
-    location_context = ""
-    if location_list:
-        location_context = "\n".join(
-            [f"- {loc['name']}: {loc['description']}" for loc in location_list]
-        )
-
-    prompt = f"""
-Given the following existing list of locations:
-{location_context}
-
-And the following chapter content:
---- CHAPTER CONTENT START ---
-{chapter_content}
---- CHAPTER CONTENT END ---
-
-Update the physical location list based on the chapter content.
-- If a new physical location is introduced, add it to the list with a description.
-- If an existing physical location's description needs to be updated, modify it.
-- If a physical location is not mentioned, keep it in the list as is.
-
-Format the output as a Markdown bulleted list. Each location should be an item.
-Start the item with the location's name in bold, followed by a colon, and then the description.
-
-Example:
-*   **Location Name One:** An updated or new description.
-*   **New Location:** A description of this newly introduced location.
-
-Provide *only* the Markdown list of locations. Do not add introductory text.
-Output in British English.
-"""
-
-    updated_location_list_text = call_llm_api(
-        prompt, config, cache_prefix="update_location_list"
-    )
-
-    if updated_location_list_text:
-        cleaned_text = updated_location_list_text.strip()
-        locations = []
-        for line in cleaned_text.split("\n"):
-            line = line.strip()
-            match = re.match(r"^\*\s*\*\*(.*?)\*\*:\s*(.*)", line)
-            if match:
-                name = match.group(1).strip()
-                description = match.group(2).strip()
-                if name and description:
-                    locations.append({"name": name, "description": description})
-            elif line.startswith("* "):
-                parts = line[2:].split(":", 1)
-                if len(parts) == 2 and parts[0].strip():
-                    name = parts[0].strip()
-                    description = parts[1].strip()
-                    locations.append({"name": name, "description": description})
-
-        if locations:
-            deduped_locations = []
-            seen_keys = set()
-            for loc in locations:
-                k = normalize_location_key(loc["name"])
-                if k and k not in seen_keys:
-                    seen_keys.add(k)
-                    canon_name = title_case_location_name(loc["name"])
-                    deduped_locations.append(
-                        {"name": canon_name, "description": loc["description"]}
-                    )
-            logging.info(
-                f"Successfully updated and parsed {len(deduped_locations)} locations."
-            )
-            return deduped_locations
-        else:
-            logging.error(
-                f"Could not parse updated location list from API response. Response:\n{cleaned_text}"
-            )
-            return location_list
-    else:
-        logging.error("Failed to update location list via API.")
-        return location_list
 
 
 def summarize_fiction_chapter(config, chapter_title, chapter_content, writing_tone=""):

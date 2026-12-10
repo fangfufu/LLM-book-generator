@@ -10,7 +10,9 @@ import logging
 import pathlib
 import re
 
-from src.llm import call_llm_api
+from src.llm.api import call_llm_api
+from src.llm.provider import get_configured_model_name
+from src.llm.tools import create_scratchpad_read_tools, create_scratchpad_write_tools
 from src.utils import sanitize_filename
 
 
@@ -25,7 +27,6 @@ def get_scratchpad_dir(config: dict) -> pathlib.Path:
         return config["scratchpad_dir_resolved"]
 
     api_settings = config.get("api_settings", {})
-    api_provider = api_settings.get("provider", "llama_cpp")
     generation_params = config.get("generation_params", {})
     main_topic = generation_params.get("main_topic", "untitled_topic")
 
@@ -33,13 +34,7 @@ def get_scratchpad_dir(config: dict) -> pathlib.Path:
     topic_hash = hashlib.sha1(main_topic.encode("utf-8")).hexdigest()[:8]
     topic_dir_name = f"{sanitized_topic}_{topic_hash}"
 
-    if api_provider in ("llama_cpp", "llama.cpp"):
-        llama_cpp_conf = api_settings.get(
-            "llama_cpp", api_settings.get("llama.cpp", {})
-        )
-        model_name = llama_cpp_conf.get("model") or "llama_cpp_default_model"
-    else:
-        model_name = "unknown_api_provider_model"
+    model_name = get_configured_model_name(config)
     sanitized_model_name = sanitize_filename(model_name, 30)
 
     base_scratchpad_dir = (
@@ -586,23 +581,18 @@ def load_specific_location_notes(
 --- End Specific Location Notes ---"""
 
 
-def save_chapter_pass(
+def save_chapter_content(
     scratchpad_dir: pathlib.Path,
     chapter_num: int,
     chapter_title: str,
-    pass_number: int,
     content: str,
 ):
-    """Saves a chapter pass output to scratchpad/chapters."""
+    """Saves a completed single-pass chapter to scratchpad/chapters."""
     chap_dir = get_chapters_dir(scratchpad_dir)
     safe_title = sanitize_filename(chapter_title, max_length=40)
-    file_path = (
-        chap_dir / f"chapter_{chapter_num:02d}_{safe_title}_pass{pass_number}.md"
-    )
+    file_path = chap_dir / f"chapter_{chapter_num:02d}_{safe_title}.md"
     file_path.write_text(content, encoding="utf-8")
-    logging.info(
-        f"Saved Chapter {chapter_num} Pass {pass_number} to scratchpad: {file_path.name}"
-    )
+    logging.info(f"Saved Chapter {chapter_num} content to scratchpad: {file_path.name}")
 
 
 def save_chapter_summary(
@@ -623,16 +613,27 @@ def load_chapter_from_scratchpad(
     scratchpad_dir: pathlib.Path, chapter_num: int
 ) -> dict[str, str] | None:
     """
-    Checks if a completed chapter (Pass 2) already exists in scratchpad.
+    Checks if a completed chapter already exists in scratchpad.
+    Prefers single-pass ``chapter_NN_*.md`` files and falls back to legacy
+    ``*_pass2.md`` files for backward compatibility.
     Returns a dict with 'content' and 'summary' if found, enabling resumption upon interruption.
     """
     chap_dir = get_chapters_dir(scratchpad_dir)
-    pass2_files = list(chap_dir.glob(f"chapter_{chapter_num:02d}_*_pass2.md"))
-    if not pass2_files:
+    candidates = [
+        f
+        for f in chap_dir.glob(f"chapter_{chapter_num:02d}_*.md")
+        if not f.name.endswith(("_summary.md", "_pass1.md"))
+    ]
+    single_pass_files = sorted(
+        f for f in candidates if not f.name.endswith("_pass2.md")
+    )
+    legacy_pass2_files = sorted(f for f in candidates if f.name.endswith("_pass2.md"))
+    chapter_files = single_pass_files or legacy_pass2_files
+    if not chapter_files:
         return None
 
-    pass2_file = pass2_files[0]
-    content = pass2_file.read_text(encoding="utf-8").strip()
+    chapter_file = chapter_files[0]
+    content = chapter_file.read_text(encoding="utf-8").strip()
     if not content or "Content generation failed" in content:
         return None
 
@@ -653,11 +654,90 @@ def update_scratchpad_entities(
     chapter_num: int,
 ):
     """
-    Prompts the LLM to update character and location markdown files and summaries
-    based on the events of the latest chapter.
+    Updates character and location markdown files and summaries based on the
+    events of the latest chapter.
+
+    When ``api_settings.enable_scratchpad_tools`` is enabled (the default),
+    the update runs as an agentic Tau harness session equipped with
+    read+write scratchpad ``AgentTool``s; the agent inspects existing notes
+    on demand and persists changes via JSON-schema-validated
+    ``upsert_character_note`` / ``upsert_location_note`` tool calls. If the
+    model emits zero write-tool calls but returns Markdown in the legacy
+    ``--- CHARACTERS UPDATE ---`` format, the Markdown parser is applied as a
+    fallback. When tools are disabled, the legacy single-shot Markdown prompt
+    path is used.
     """
     char_summary_text = load_character_summary_text(scratchpad_dir)
     loc_summary_text = load_location_summary_text(scratchpad_dir)
+    api_settings = config.get("api_settings", {})
+    enable_tools = bool(api_settings.get("enable_scratchpad_tools", True))
+
+    if enable_tools:
+        read_tools = create_scratchpad_read_tools(scratchpad_dir)
+        write_tools, stats = create_scratchpad_write_tools(scratchpad_dir, chapter_num)
+
+        tool_prompt = f"""
+You are the continuity editor for a novel. Chapter {chapter_num} titled '{chapter_title}' has just been written.
+
+--- Current Characters Overview ---
+{char_summary_text}
+
+--- Current Locations Overview ---
+{loc_summary_text}
+
+--- Chapter Content ---
+{chapter_content}
+--- End Chapter Content ---
+
+Update the scratchpad notes to reflect what happened in this chapter:
+1. You may call list_characters, read_character_note, list_locations, read_location_note,
+   list_chapter_summaries, or read_chapter_summary first to inspect existing notes if needed.
+2. For EVERY character who appeared or had a development in this chapter, call
+   upsert_character_note with their exact existing name (or full name if new), an updated
+   1-2 sentence summary, and a concise development_note describing their actions, discoveries,
+   or status in Chapter {chapter_num}.
+3. For EVERY location that appeared in this chapter, call upsert_location_note with its exact
+   existing name (do not add leading articles like 'The' or change capitalization), an updated
+   1-2 sentence summary, and a concise development_note describing events, atmosphere, or
+   changes there in Chapter {chapter_num}.
+4. Include newly introduced significant characters and locations as well.
+
+After all tool calls, briefly confirm in one sentence which notes you updated.
+Write summaries and notes in British English.
+"""
+        system_prompt = (
+            "You are a meticulous continuity editor for a novel. You keep the "
+            "story's character and location notes accurate by persisting every "
+            "change through the provided upsert tools rather than prose alone."
+        )
+        max_turns = max(int(api_settings.get("max_turns", 8)), 12)
+        response = call_llm_api(
+            tool_prompt,
+            config,
+            system_prompt=system_prompt,
+            tools=read_tools + write_tools,
+            max_turns=max_turns,
+            use_cache=False,
+        )
+
+        logging.info(
+            f"Scratchpad update tool invocations for Chapter {chapter_num}: {stats}"
+        )
+        if stats["character_updates"] + stats["location_updates"] == 0:
+            if response and (
+                "--- CHARACTERS UPDATE ---" in response
+                or "--- LOCATIONS UPDATE ---" in response
+            ):
+                logging.info(
+                    "No write-tool calls were made for Chapter "
+                    f"{chapter_num}; falling back to Markdown parsing."
+                )
+                _apply_scratchpad_updates(scratchpad_dir, response, chapter_num)
+            else:
+                logging.warning(
+                    f"No scratchpad updates generated for Chapter {chapter_num}."
+                )
+        return
 
     prompt = f"""
 You are an assistant tracking characters, locations, and continuity for a novel.
@@ -705,13 +785,162 @@ Output in British English.
     _apply_scratchpad_updates(scratchpad_dir, response, chapter_num)
 
 
+def upsert_character_entity(
+    scratchpad_dir: pathlib.Path,
+    name: str,
+    summary: str,
+    notes_str: str,
+    chapter_num: int,
+) -> pathlib.Path:
+    """
+    Creates or updates a single character's markdown note and synchronizes
+    ``character/summary.md``. Handles name deduplication against existing
+    notes. Returns the path of the character note file.
+    """
+    char_dir = get_character_dir(scratchpad_dir)
+
+    char_file = find_existing_character_file(char_dir, name)
+    if not char_file:
+        safe_name = sanitize_filename(name, max_length=50)
+        char_file = char_dir / f"{safe_name}.md"
+
+    if char_file.exists():
+        existing = char_file.read_text(encoding="utf-8")
+        # Update summary if present
+        if "## Short Summary" in existing:
+            existing = re.sub(
+                r"## Short Summary\n.*?(?=\n##|\Z)",
+                f"## Short Summary\n{summary}\n",
+                existing,
+                flags=re.DOTALL,
+            )
+        # Append chapter note to developments
+        new_note = f"\n  - **Chapter {chapter_num}:** {notes_str}"
+        if "## Story Developments" in existing:
+            existing = existing.replace(
+                "## Story Developments", f"## Story Developments{new_note}"
+            )
+        else:
+            existing += f"\n\n## Story Developments\n{new_note}\n"
+        char_file.write_text(existing, encoding="utf-8")
+        logging.info(f"Updated scratchpad character note: {char_file.name}")
+    else:
+        new_content = f"""# {name}
+
+## Short Summary
+{summary}
+
+## Character Notes & Development
+- **Role & Significance:** {summary}
+- **Status:** Active
+- **Story Developments:**
+  - **Chapter {chapter_num}:** {notes_str}
+"""
+        char_file.write_text(new_content, encoding="utf-8")
+        logging.info(f"Added new character to scratchpad: {char_file.name}")
+
+    _sync_summary_file(
+        char_dir,
+        "Characters Summary",
+        [{"name": name, "summary": summary}],
+        is_location=False,
+    )
+    return char_file
+
+
+def upsert_location_entity(
+    scratchpad_dir: pathlib.Path,
+    name: str,
+    summary: str,
+    notes_str: str,
+    chapter_num: int,
+) -> pathlib.Path:
+    """
+    Creates or updates a single location's markdown note and synchronizes
+    ``location/summary.md``. Handles name canonicalization and deduplication
+    against existing notes (collapsing variants like 'The X' / 'x').
+    Returns the path of the location note file.
+    """
+    loc_dir = get_location_dir(scratchpad_dir)
+
+    loc_file = find_existing_location_file(loc_dir, name)
+    canon_name = title_case_location_name(name)
+
+    if loc_file and loc_file.exists():
+        existing = loc_file.read_text(encoding="utf-8")
+        if "## Short Summary" in existing:
+            existing = re.sub(
+                r"## Short Summary\n.*?(?=\n##|\Z)",
+                f"## Short Summary\n{summary}\n",
+                existing,
+                flags=re.DOTALL,
+            )
+        new_note = f"\n  - **Chapter {chapter_num}:** {notes_str}"
+        if "## Story Developments" in existing:
+            existing = existing.replace(
+                "## Story Developments", f"## Story Developments{new_note}"
+            )
+        else:
+            existing += f"\n\n## Story Developments\n{new_note}\n"
+        loc_file.write_text(existing, encoding="utf-8")
+        logging.info(f"Updated scratchpad location note: {loc_file.name}")
+    else:
+        safe_name = sanitize_filename(canon_name, max_length=50)
+        loc_file = loc_dir / f"{safe_name}.md"
+        new_content = f"""# {canon_name}
+
+## Short Summary
+{summary}
+
+## Location Details & Atmosphere
+- **Significance:** {summary}
+- **Story Developments:**
+  - **Chapter {chapter_num}:** {notes_str}
+"""
+        loc_file.write_text(new_content, encoding="utf-8")
+        logging.info(f"Added new location to scratchpad: {loc_file.name}")
+
+    _sync_summary_file(
+        loc_dir,
+        "Locations Summary",
+        [{"name": name, "summary": summary}],
+        is_location=True,
+    )
+    return loc_file
+
+
+def _parse_entity_items(text_block: str) -> list[dict[str, str]]:
+    """Parses '* **Name**: summary' bullet items with nested notes from Markdown update text."""
+    items = []
+    current_item = None
+    for line in text_block.splitlines():
+        line_str = line.strip()
+        # Match bullet item: * **Name**: Description
+        m = re.match(r"^[\*\-]\s*\*\*(.*?)\*\*:\s*(.*)", line_str)
+        if m:
+            if current_item:
+                items.append(current_item)
+            current_item = {
+                "name": m.group(1).strip(),
+                "summary": m.group(2).strip(),
+                "notes": [],
+            }
+        elif current_item and line_str.startswith(("-", "*", "•", "Notes:")):
+            cleaned_note = re.sub(r"^[-*•\s]*(?:Notes:\s*)?", "", line_str).strip()
+            if cleaned_note:
+                current_item["notes"].append(cleaned_note)
+        elif current_item and line_str:
+            current_item["notes"].append(line_str)
+
+    if current_item:
+        items.append(current_item)
+    return items
+
+
 def _apply_scratchpad_updates(
     scratchpad_dir: pathlib.Path, update_text: str, chapter_num: int
 ):
     """Parses LLM update text and applies updates to character and location markdown files."""
-    char_dir = get_character_dir(scratchpad_dir)
-    loc_dir = get_location_dir(scratchpad_dir)
-
     # Split into characters section and locations section
     char_part = ""
     loc_part = ""
@@ -730,133 +959,22 @@ def _apply_scratchpad_updates(
     elif "--- END UPDATE ---" in char_part and not loc_part:
         char_part = char_part.split("--- END UPDATE ---", 1)[0]
 
-    def _parse_entity_items(text_block: str) -> list[dict[str, str]]:
-        items = []
-        current_item = None
-        for line in text_block.splitlines():
-            line_str = line.strip()
-            # Match bullet item: * **Name**: Description
-            m = re.match(r"^[\*\-]\s*\*\*(.*?)\*\*:\s*(.*)", line_str)
-            if m:
-                if current_item:
-                    items.append(current_item)
-                current_item = {
-                    "name": m.group(1).strip(),
-                    "summary": m.group(2).strip(),
-                    "notes": [],
-                }
-            elif current_item and line_str.startswith(("-", "*", "•", "Notes:")):
-                cleaned_note = re.sub(r"^[-*•\s]*(?:Notes:\s*)?", "", line_str).strip()
-                if cleaned_note:
-                    current_item["notes"].append(cleaned_note)
-            elif current_item and line_str:
-                current_item["notes"].append(line_str)
-
-        if current_item:
-            items.append(current_item)
-        return items
-
     char_items = _parse_entity_items(char_part)
     loc_items = _parse_entity_items(loc_part)
 
     # Update characters
     for item in char_items:
-        name = item["name"]
-        summary = item["summary"]
-        notes_str = "; ".join(item["notes"]) if item["notes"] else summary
-
-        char_file = find_existing_character_file(char_dir, name)
-        if not char_file:
-            safe_name = sanitize_filename(name, max_length=50)
-            char_file = char_dir / f"{safe_name}.md"
-
-        if char_file.exists():
-            existing = char_file.read_text(encoding="utf-8")
-            # Update summary if present
-            if "## Short Summary" in existing:
-                existing = re.sub(
-                    r"## Short Summary\n.*?(?=\n##|\Z)",
-                    f"## Short Summary\n{summary}\n",
-                    existing,
-                    flags=re.DOTALL,
-                )
-            # Append chapter note to developments
-            new_note = f"\n  - **Chapter {chapter_num}:** {notes_str}"
-            if "## Story Developments" in existing:
-                existing = existing.replace(
-                    "## Story Developments", f"## Story Developments{new_note}"
-                )
-            else:
-                existing += f"\n\n## Story Developments\n{new_note}\n"
-            char_file.write_text(existing, encoding="utf-8")
-            logging.info(f"Updated scratchpad character note: {char_file.name}")
-        else:
-            new_content = f"""# {name}
-
-## Short Summary
-{summary}
-
-## Character Notes & Development
-- **Role & Significance:** {summary}
-- **Status:** Active
-- **Story Developments:**
-  - **Chapter {chapter_num}:** {notes_str}
-"""
-            char_file.write_text(new_content, encoding="utf-8")
-            logging.info(f"Added new character to scratchpad: {char_file.name}")
-
-    # Rebuild character summary.md
-    if char_items:
-        _sync_summary_file(
-            char_dir, "Characters Summary", char_items, is_location=False
+        notes_str = "; ".join(item["notes"]) if item["notes"] else item["summary"]
+        upsert_character_entity(
+            scratchpad_dir, item["name"], item["summary"], notes_str, chapter_num
         )
 
     # Update locations
     for item in loc_items:
-        name = item["name"]
-        summary = item["summary"]
-        notes_str = "; ".join(item["notes"]) if item["notes"] else summary
-
-        loc_file = find_existing_location_file(loc_dir, name)
-        canon_name = title_case_location_name(name)
-
-        if loc_file and loc_file.exists():
-            existing = loc_file.read_text(encoding="utf-8")
-            if "## Short Summary" in existing:
-                existing = re.sub(
-                    r"## Short Summary\n.*?(?=\n##|\Z)",
-                    f"## Short Summary\n{summary}\n",
-                    existing,
-                    flags=re.DOTALL,
-                )
-            new_note = f"\n  - **Chapter {chapter_num}:** {notes_str}"
-            if "## Story Developments" in existing:
-                existing = existing.replace(
-                    "## Story Developments", f"## Story Developments{new_note}"
-                )
-            else:
-                existing += f"\n\n## Story Developments\n{new_note}\n"
-            loc_file.write_text(existing, encoding="utf-8")
-            logging.info(f"Updated scratchpad location note: {loc_file.name}")
-        else:
-            safe_name = sanitize_filename(canon_name, max_length=50)
-            loc_file = loc_dir / f"{safe_name}.md"
-            new_content = f"""# {canon_name}
-
-## Short Summary
-{summary}
-
-## Location Details & Atmosphere
-- **Significance:** {summary}
-- **Story Developments:**
-  - **Chapter {chapter_num}:** {notes_str}
-"""
-            loc_file.write_text(new_content, encoding="utf-8")
-            logging.info(f"Added new location to scratchpad: {loc_file.name}")
-
-    # Rebuild location summary.md
-    if loc_items:
-        _sync_summary_file(loc_dir, "Locations Summary", loc_items, is_location=True)
+        notes_str = "; ".join(item["notes"]) if item["notes"] else item["summary"]
+        upsert_location_entity(
+            scratchpad_dir, item["name"], item["summary"], notes_str, chapter_num
+        )
 
 
 def _sync_summary_file(
