@@ -5,21 +5,27 @@ generation_params:
   main_topic: >-
     Counterintelligence operations against the Reptilian operatives
     embedded in the British establishment
-  is_fiction: true
-  fiction_chapter_count: 50
-  generate_foreword: true
-  generate_acknowledgements: true
-  generate_appendix: true
-  include_about_author_in_main_book: true
-  setting: 'Contemporary world '
-  num_chapter_fallback: 3
-  num_sections_per_chapter_fallback: 2
+  book_instructions: ''
   book_title: ''
   book_subtitle: ''
+  setting: Contemporary world
   writing_tone: ''
   random_topic_seed: ''
-  length_modifier: ''
-  generate_character_list: false
+  target_chapters: 0
+  max_chapters: 60
+  target_words_per_chapter: 2000
+  max_revision_rounds: 3
+  front_matter:
+    table_of_contents: auto
+    dedication: auto
+    foreword: auto
+    preface: auto
+    acknowledgements: auto
+  back_matter:
+    appendix: auto
+    glossary: auto
+    bibliography: auto
+    about_the_author: auto
 api_settings:
   provider: llama_cpp
   model: qwen4:Q8
@@ -28,8 +34,8 @@ api_settings:
   thinking_level: low
   thinking_format: qwen-chat-template
   # max_tokens: 16384
-  max_turns: 8
-  enable_memory_tools: true
+  max_turns: 0
+  context_window: 0
   timeout_seconds: 180
   default_max_retries: 10
   default_retry_delay_seconds: 5

@@ -129,19 +129,39 @@ class TestTauLiveIntegration(unittest.TestCase):
                 book_slug="live_test_book",
                 book_title="Live Integration Novel",
             )
-            store.initialise_book_memory(
+            from src.memory.book_memory import CategorySpec
+            from src.models import BookBlueprint
+
+            store.save_taxonomy(
                 [
-                    {
-                        "name": "Elena Vance",
-                        "description": "Undercover field agent.",
-                    }
-                ],
-                [
-                    {
-                        "name": "Whitehall Bunker",
-                        "description": "Secret command centre.",
-                    }
-                ],
+                    CategorySpec("characters", "character", "Characters."),
+                    CategorySpec("locations", "location", "Locations."),
+                ]
+            )
+            store.save_book_blueprint(
+                BookBlueprint(
+                    book_title="Live Integration Novel",
+                    writing_tone="Atmospheric",
+                    book_form="novel",
+                    blueprint="Live test mission.",
+                    initial_direction="Start at Whitehall.",
+                )
+            )
+            store.upsert_entity(
+                name="Elena Vance",
+                summary="Undercover field agent.",
+                development_note="Undercover field agent.",
+                chapter_num=0,
+                folder="characters",
+                note_type="character",
+            )
+            store.upsert_entity(
+                name="Whitehall Bunker",
+                summary="Secret command centre.",
+                development_note="Secret command centre.",
+                chapter_num=0,
+                folder="locations",
+                note_type="location",
             )
 
             read_tools = create_memory_read_tools(store)
@@ -187,6 +207,72 @@ class TestTauLiveIntegration(unittest.TestCase):
                 encoding="utf-8"
             )
             self.assertIn("Chapter 1", elena_note)
+
+    def test_live_action_tools_smoke(self):
+        """Live model exercises define_taxonomy, plan_next_chapter, submit_critique."""
+        from src.llm.book_tools import (
+            create_architect_tools,
+            create_critic_tools,
+            create_editorial_tools,
+        )
+        from src.models import BookBlueprint
+
+        vault_dir = self.temp_dir / "action_tools_vault"
+        config = _live_config(self.temp_dir)
+        with BasicMemoryMcpSession(
+            vault_dir, semantic_search=False, book_slug="live_action_smoke"
+        ) as session:
+            store = BookMemoryStore(
+                session,
+                book_slug="live_action_smoke",
+                book_title="Live Action Smoke",
+                config=config,
+            )
+            arch_tools, arch_state = create_architect_tools(store, config)
+            call_llm_api(
+                "Register 2 categories (concepts, entities) using `define_taxonomy`.",
+                config,
+                system_prompt="Call `define_taxonomy` once and stop.",
+                tools=[arch_tools[0]],
+                max_turns=4,
+                use_cache=False,
+            )
+            self.assertTrue(arch_state["taxonomy_defined"])
+
+            store.save_book_blueprint(
+                BookBlueprint(
+                    book_title="Live Action Smoke",
+                    writing_tone="Crisp",
+                    book_form="monograph",
+                    blueprint="Short test book.",
+                    initial_direction="Ch 1.",
+                )
+            )
+            ed_tools, ed_state = create_editorial_tools(
+                store, config, completed_chapters=[], next_chapter_num=1
+            )
+            call_llm_api(
+                "Plan Chapter 1 ('Introduction') in continuous mode using `plan_next_chapter`.",
+                config,
+                system_prompt="Call `plan_next_chapter` once and finish.",
+                tools=[ed_tools[0]],
+                max_turns=4,
+                use_cache=False,
+            )
+            self.assertEqual(ed_state["decision"], "plan")
+
+            crit_tools, crit_state = create_critic_tools(
+                store, chapter_num=1, round_num=1
+            )
+            call_llm_api(
+                "Approve Chapter 1 with zero issues using `submit_critique`.",
+                config,
+                system_prompt="Call `submit_critique` once and finish.",
+                tools=crit_tools,
+                max_turns=4,
+                use_cache=False,
+            )
+            self.assertIsNotNone(crit_state["critique"])
 
 
 if __name__ == "__main__":

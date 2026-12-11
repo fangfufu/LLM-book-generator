@@ -1,887 +1,827 @@
+"""Unified agentic book generation orchestrator and zero-LLM vault assembler."""
+
+from __future__ import annotations
+
 import contextlib
 import hashlib
 import logging
 import pathlib
 import sys
+import threading
 import time
+from collections.abc import Callable, Sequence
+from typing import Any
 
-from src.config import load_config
+from src.config import load_config, normalise_and_validate_config
 from src.constants import DEFAULT_WRITING_TONE
-from src.emitter import assemble_docx, assemble_marketing_docx
-from src.generators.common import (
+from src.emitter import (
+    assemble_docx,
+    assemble_markdown,
+    assemble_marketing_docx,
+)
+from src.generators import (
+    GenerationPausedError,
+    check_stop_requested,
+    critique_chapter,
+    decide_next_step,
     determine_gender_from_name,
-    format_character_list_for_prompt,
-    format_location_list_for_prompt,
     generate_back_matter,
     generate_book_blurb,
-    generate_book_title,
-    generate_chapter_summary,
-    generate_character_list,
     generate_front_matter,
     generate_overall_summary,
     generate_random_gender,
     generate_random_name,
     generate_random_topic,
-    generate_setting,
-    generate_writing_tone,
-    is_book_non_fiction,
+    plan_structure_and_publishing,
+    revise_chapter,
+    run_book_architect,
     save_summary_to_markdown,
+    summarise_chapter,
+    write_chapter,
 )
-from src.generators.fiction import (
-    generate_fiction_chapter,
-    generate_fiction_chapter_outline,
-    generate_location_list,
-    generate_overall_story,
-    generate_universe_taxonomy,
-    summarize_fiction_chapter,
+from src.generators.publishing import _build_copyright_page
+from src.llm import (
+    RunTelemetry,
+    format_telemetry_summary,
+    get_configured_model_name,
+    verify_provider_connection,
 )
-from src.generators.non_fiction import (
-    generate_chapter_outline,
-    generate_section_content,
-    generate_section_titles,
-)
-from src.llm import get_configured_model_name, verify_provider_connection
 from src.memory import (
     BookMemoryStore,
     compute_book_slug,
+    find_single_in_progress_book_topic,
     get_consolidation_interval,
     resolve_memory_dir,
     split_frontmatter,
     verify_basic_memory,
 )
+from src.models import (
+    BookStructure,
+    ChapterPlan,
+    CompletedChapter,
+    PublishingPlan,
+)
 from src.utils import sanitize_filename
 
 
-def run_generation_process_fiction(
-    config,
-    output_base_dir,
-    equation_image_dir,
+def _build_summary_context(
+    completed_chapters: Sequence[CompletedChapter],
+) -> str:
+    parts = [
+        f"Chapter {ch.chapter_num} ('{ch.title}'): "
+        f"{(ch.summary or ch.objective).strip()}"
+        for ch in completed_chapters
+        if (ch.summary or ch.objective).strip()
+    ]
+    if parts:
+        return "Chapter summaries:\n" + "\n\n".join(parts)
+    return "[No chapter summaries available]"
+
+
+def _build_body_matter_dict(
+    completed_chapters: Sequence[CompletedChapter],
+) -> dict[str, list[dict[str, str]]]:
+    body: dict[str, list[dict[str, str]]] = {}
+    for ch in completed_chapters:
+        body[ch.title] = [
+            {"title": sec.title, "content": sec.content} for sec in ch.sections
+        ]
+    return body
+
+
+def _build_chapter_breakdown(
+    completed_chapters: Sequence[CompletedChapter],
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "chapter_num": ch.chapter_num,
+            "title": ch.title,
+            "sections": [s.title for s in ch.sections if s.title],
+            "summary": ch.summary or ch.objective,
+        }
+        for ch in completed_chapters
+    ]
+
+
+def _find_any_single_book_topic(vault_dir: pathlib.Path) -> str | None:
+    books_dir = vault_dir / "books"
+    if not books_dir.is_dir():
+        return None
+    topics: list[str] = []
+    for book_md in sorted(books_dir.glob("*/book.md")):
+        try:
+            fm, _ = split_frontmatter(book_md.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        topic = str(fm.get("main_topic") or "").strip()
+        if topic:
+            topics.append(topic)
+    return topics[0] if len(topics) == 1 else None
+
+
+def _emit_outputs(
+    config: dict[str, Any],
+    store: BookMemoryStore,
+    front_matter: dict[str, Any],
+    completed_chapters: Sequence[CompletedChapter],
+    back_matter: dict[str, Any],
+    blurb_text: str,
+    summary_context: str,
+    book_title: str,
+    equation_image_dir: pathlib.Path,
+    output_base_dir: pathlib.Path,
     *,
-    memory_store=None,
-):
-    logging.info("Starting fiction book generation process...")
-    start_time = time.time()
-    generation_params = config.get("generation_params", {})
-    book_title = generation_params.get("book_title") or "Untitled Fiction"
-    writing_tone = generation_params.get("writing_tone")
-    main_topic = generation_params.get("main_topic") or book_title
-    book_slug = compute_book_slug(main_topic)
+    structure: BookStructure | None = None,
+    telemetry: RunTelemetry | None = None,
+) -> dict[str, pathlib.Path | None]:
+    body_matter = _build_body_matter_dict(completed_chapters)
+    blueprint = store.load_book_blueprint()
+    blueprint_text = blueprint.blueprint if blueprint else None
+    book_form = blueprint.book_form if blueprint else None
+    vault_overview = store.build_vault_overview()
+    breakdown = _build_chapter_breakdown(completed_chapters)
 
-    if memory_store is not None:
-        store_ctx = contextlib.nullcontext(memory_store)
-    else:
-        vault_dir = resolve_memory_dir(config)
-        logging.info(
-            "Using Basic Memory vault directory: %s (book_slug='%s')",
-            vault_dir,
-            book_slug,
-        )
-        store_ctx = BookMemoryStore.open_mcp(
-            config, book_slug=book_slug, book_title=book_title
-        )
-
-    consolidation_interval = get_consolidation_interval(config)
-
-    with store_ctx as store:
-        # 1-3. Handle 3 startup states: resume book, new book in shared
-        # universe, or fresh vault bootstrap.
-        overall_story = None
-        if store.has_initialised_book():
-            logging.info(
-                "--- Resuming initialised book '%s' from Basic Memory ---",
-                book_slug,
-            )
-            story_note = store._read_note_json(store.overall_story_path)
-            if story_note and story_note.get("content"):
-                _, story_body = split_frontmatter(str(story_note["content"]))
-                # Strip leading '# Title' heading if present.
-                lines = story_body.strip().splitlines()
-                if lines and lines[0].startswith("# "):
-                    story_body = "\n".join(lines[1:]).strip()
-                overall_story = story_body.strip() or None
-            if not overall_story:
-                overall_story = generate_overall_story(
-                    config, writing_tone=writing_tone
-                )
-            if not overall_story:
-                logging.critical(
-                    "Fatal: Failed to load or generate the overall story. Exiting."
-                )
-                sys.exit(1)
-            character_list = store.load_characters()
-            location_list = store.load_locations()
-            generation_params["character_list"] = character_list
-        elif store.has_existing_universe():
-            logging.info(
-                "--- Bootstrapping new book '%s' inside existing shared universe ---",
-                book_title,
-            )
-            universe_context = store.build_universe_context()
-            overall_story = generate_overall_story(
-                config,
-                writing_tone=writing_tone,
-                universe_context=universe_context,
-            )
-            if not overall_story:
-                logging.critical(
-                    "Fatal: Failed to generate the overall story. Exiting."
-                )
-                sys.exit(1)
-
-            store.discover_or_seed_taxonomy()
-            logging.info("--- Generating Character List (Shared Universe) ---")
-            character_list = generate_character_list(
-                config,
-                book_title,
-                overall_story=overall_story,
-                existing_characters_context=store.build_character_overview(),
-            )
-            logging.info("--- Generating Location List (Shared Universe) ---")
-            location_list = generate_location_list(
-                config,
-                overall_story,
-                existing_locations_context=store.build_location_overview(),
-            )
-            store.initialise_book_memory(
-                character_list,
-                location_list,
-                overall_story=overall_story,
-            )
-            character_list = store.load_characters()
-            location_list = store.load_locations()
-            generation_params["character_list"] = character_list
-        else:
-            logging.info("--- Generating Overall Story ---")
-            overall_story = generate_overall_story(config, writing_tone=writing_tone)
-            if not overall_story:
-                logging.critical(
-                    "Fatal: Failed to generate the overall story. Exiting."
-                )
-                sys.exit(1)
-
-            logging.info("--- Generating Universe Taxonomy ---")
-            proposed_categories = generate_universe_taxonomy(config, overall_story)
-
-            logging.info("--- Generating Character List ---")
-            character_list = generate_character_list(
-                config, book_title, overall_story=overall_story
-            )
-
-            logging.info("--- Generating Location List ---")
-            location_list = generate_location_list(config, overall_story)
-
-            store.initialise_book_memory(
-                character_list,
-                location_list,
-                overall_story=overall_story,
-                proposed_categories=proposed_categories,
-            )
-
-        # 4. Break down the story into chapters.
-        logging.info(
-            "--- Generating Fiction Chapter Outline (Titles and Summaries) ---"
-        )
-        fiction_chapter_count = generation_params.get("fiction_chapter_count", 20)
-        character_context_for_prompts = (
-            store.build_character_overview()
-            or format_character_list_for_prompt(character_list)
-        )
-        location_context_for_prompts = (
-            store.build_location_overview()
-            or format_location_list_for_prompt(location_list)
-        )
-        chapters = generate_fiction_chapter_outline(
+    stem = sanitize_filename(book_title)
+    marketing_path: pathlib.Path | None = None
+    if stem and not stem.startswith("sanitized_empty"):
+        marketing_path = assemble_marketing_docx(
             config,
-            overall_story,
-            character_context_for_prompts,
-            location_context_for_prompts,
-            fiction_chapter_count,
-            writing_tone,
+            back_matter,
+            blurb_text,
+            summary_context,
+            stem,
+            equation_image_dir,
+            output_base_dir,
+            blueprint_text=blueprint_text,
+            book_form=book_form,
+            vault_overview=vault_overview,
+            chapter_breakdown=breakdown,
+            book_structure=structure,
+            telemetry=telemetry,
         )
-        if not chapters:
-            logging.critical("Fatal: Failed to generate chapter outline. Exiting.")
+    else:
+        logging.error(
+            "Could not derive valid filename stem from '%s'; skipping marketing DOCX.",
+            book_title,
+        )
+
+    markdown_path = assemble_markdown(
+        config,
+        front_matter,
+        body_matter,
+        back_matter,
+        book_title,
+        output_base_dir,
+        book_structure=structure,
+    )
+    docx_path = assemble_docx(
+        config,
+        front_matter,
+        body_matter,
+        back_matter,
+        book_title,
+        equation_image_dir,
+        output_base_dir,
+        book_structure=structure,
+    )
+    return {
+        "docx_path": docx_path,
+        "marketing_docx_path": marketing_path,
+        "markdown_path": markdown_path,
+    }
+
+
+def assemble_from_vault(
+    config: dict[str, Any],
+    store: BookMemoryStore,
+    output_base_dir: pathlib.Path,
+    equation_image_dir: pathlib.Path,
+    *,
+    telemetry: RunTelemetry | None = None,
+) -> dict[str, pathlib.Path | None]:
+    """
+    Zero-LLM re-assembly of ``.docx``, ``_Marketing.docx``, ``.md``, and
+    ``_Summary.md`` directly from persisted Basic Memory checkpoints.
+    """
+    logging.info("Assembling outputs from Basic Memory vault (zero-LLM)...")
+    meta = store.load_book_metadata()
+    gen_params = config.setdefault("generation_params", {})
+    book_title = str(
+        meta.get("book_title") or gen_params.get("book_title") or store.book_title
+    )
+    gen_params["book_title"] = book_title
+    if meta.get("writing_tone"):
+        gen_params["writing_tone"] = str(meta["writing_tone"])
+    if meta.get("setting"):
+        gen_params["setting"] = str(meta["setting"])
+    author_name = str(meta.get("author") or gen_params.get("author_name") or "Author")
+    gen_params["author_name"] = author_name
+
+    completed_chapters, _ = store.reconstruct_book_progress()
+    structure = store.load_book_structure() or BookStructure(use_parts=False)
+    pub_plan = store.load_publishing_plan() or PublishingPlan()
+
+    cfg_subtitle = str(gen_params.get("book_subtitle") or "").strip()
+    effective_subtitle = cfg_subtitle or pub_plan.book_subtitle
+    gen_params["book_subtitle"] = effective_subtitle
+
+    front_matter: dict[str, Any] = {
+        "title_page": {
+            "title": book_title,
+            "subtitle": effective_subtitle,
+            "author": author_name,
+        },
+        "copyright_page": _build_copyright_page(author_name, pub_plan.copyright_mode),
+        "table_of_contents": pub_plan.include_table_of_contents,
+    }
+    for key in ("dedication", "foreword", "preface", "acknowledgements"):
+        if pub_plan.is_enabled(key):
+            front_matter[key] = store.load_matter_item("front_matter", key)
+        else:
+            front_matter[key] = None
+
+    back_matter: dict[str, Any] = {}
+    for key in ("appendix", "glossary", "bibliography"):
+        if pub_plan.is_enabled(key):
+            back_matter[key] = store.load_matter_item("back_matter", key)
+        else:
+            back_matter[key] = None
+
+    saved_about = store.load_matter_item("back_matter", "about_the_author")
+    if pub_plan.include_about_the_author:
+        back_matter["about_the_author"] = saved_about
+    else:
+        back_matter["about_the_author_marketing"] = saved_about
+        back_matter["about_the_author"] = None
+
+    blurb = str(store.load_matter_item("blurb", "blurb") or "")
+    overall_summary = store.load_overall_summary_note()
+    summary_path: pathlib.Path | None = None
+    if overall_summary:
+        summary_path = save_summary_to_markdown(
+            book_title, overall_summary, output_base_dir
+        )
+
+    summary_context = _build_summary_context(completed_chapters)
+    emitted = _emit_outputs(
+        config,
+        store,
+        front_matter,
+        completed_chapters,
+        back_matter,
+        blurb,
+        summary_context,
+        book_title,
+        equation_image_dir,
+        output_base_dir,
+        structure=structure,
+        telemetry=telemetry,
+    )
+    emitted["summary_path"] = summary_path
+    return emitted
+
+
+def _bootstrap_author(config: dict[str, Any]) -> tuple[str, str]:
+    gen_params = config.setdefault("generation_params", {})
+    author_name = str(gen_params.get("author_name") or "").strip()
+    author_gender = str(gen_params.get("author_gender") or "").strip().lower()
+    valid_genders = ("male", "female", "other")
+
+    if not author_name and not author_gender:
+        author_gender = generate_random_gender(config)
+        generated_name = generate_random_name(config, author_gender)
+        if not generated_name:
+            logging.critical("Fatal: Failed to generate author name.")
             sys.exit(1)
-        store.save_chapter_outline(chapters)
-
-        # 5. Write each chapter (single-pass agentic generation backed by
-        # Basic Memory).
-        logging.info("--- Generating Fiction Chapter Content (Basic Memory) ---")
-        body_matter = {}
-        previous_chapters_summaries = []
-        recently_touched: list[str] = []
-
-        for i, chapter in enumerate(chapters):
-            chapter_title = chapter.get("title")
-            chapter_summary = chapter.get("summary")
-            chapter_num = i + 1
-            logging.info(
-                "--- Processing Chapter %d: '%s' ---",
-                chapter_num,
-                chapter_title,
+        author_name = generated_name
+    elif not author_name:
+        generated_name = generate_random_name(config, author_gender)
+        if not generated_name:
+            logging.critical(
+                "Fatal: Failed to generate author name for gender '%s'.",
+                author_gender,
             )
+            sys.exit(1)
+        author_name = generated_name
+    elif not author_gender:
+        determined = determine_gender_from_name(config, author_name)
+        author_gender = determined if determined else "other"
 
-            cached_chapter = store.load_chapter_checkpoint(chapter_num)
-            if cached_chapter:
-                logging.info(
-                    "Chapter %d ('%s') already completed in Basic Memory. "
-                    "Reusing content.",
-                    chapter_num,
-                    chapter_title,
-                )
-                final_content = cached_chapter["content"]
-                body_matter[chapter_title] = [{"title": "", "content": final_content}]
-                summary_to_record = cached_chapter.get("summary") or chapter_summary
-                if summary_to_record:
-                    chapter["summary"] = summary_to_record
-                if chapter_title and summary_to_record:
-                    previous_chapters_summaries.append(
-                        f"Chapter {chapter_num} ('{chapter_title}'): "
-                        f"{summary_to_record.strip()}"
-                    )
-                continue
-
-            previous_chapters_summary_str = "\n".join(previous_chapters_summaries)
-            if not previous_chapters_summary_str:
-                previous_chapters_summary_str = "This is the first chapter."
-
-            char_summary_str = store.build_character_overview()
-            loc_summary_str = store.build_location_overview()
-
-            final_content = generate_fiction_chapter(
-                config,
-                previous_chapters_summary_str,
-                chapter_title,
-                chapter_summary,
-                character_summary=char_summary_str,
-                location_summary=loc_summary_str,
-                writing_tone=writing_tone,
-                chapter_num=chapter_num,
-                book_memory=store,
-            )
-            store.save_chapter_prose(chapter_num, chapter_title, final_content)
-            body_matter[chapter_title] = [{"title": "", "content": final_content}]
-
-            if final_content and "Content generation failed" not in final_content:
-                new_summary = summarize_fiction_chapter(
-                    config, chapter_title, final_content, writing_tone
-                )
-                if new_summary:
-                    logging.info(
-                        "Successfully summarised chapter '%s' based on its content.",
-                        chapter_title,
-                    )
-                    chapter_summary = new_summary
-                else:
-                    logging.warning(
-                        "Failed to generate a new summary for chapter '%s'. "
-                        "Falling back to original summary.",
-                        chapter_title,
-                    )
-                chapter["summary"] = chapter_summary
-                store.save_chapter_summary(chapter_num, chapter_title, chapter_summary)
-
-                logging.info(
-                    "--- Updating Basic Memory Graph after Chapter %d ---",
-                    chapter_num,
-                )
-                upd_stats = store.update_book_memory_after_chapter(
-                    config,
-                    chapter_title,
-                    final_content,
-                    chapter_num=chapter_num,
-                )
-                recently_touched.extend(upd_stats.get("paths", []))
-
-                if (
-                    consolidation_interval > 0
-                    and chapter_num % consolidation_interval == 0
-                    and recently_touched
-                ):
-                    logging.info(
-                        "--- Running Periodic Memory Consolidation after "
-                        "Chapter %d ---",
-                        chapter_num,
-                    )
-                    store.run_consolidation_pass(
-                        config, candidate_paths=recently_touched
-                    )
-                    recently_touched.clear()
-            else:
-                logging.warning(
-                    "Skipping summary generation and Basic Memory updates for "
-                    "chapter '%s' due to content generation failure.",
-                    chapter_title,
-                )
-
-            if chapter_title and chapter_summary:
-                summary_entry = (
-                    f"Chapter {chapter_num} ('{chapter_title}'): "
-                    f"{chapter_summary.strip()}"
-                )
-                previous_chapters_summaries.append(summary_entry)
-
-        summary_parts = []
-        for i, chapter in enumerate(chapters):
-            title = chapter.get("title", "")
-            summary = chapter.get("summary", "").strip()
-            if title and summary:
-                summary_parts.append(f"Chapter {i + 1} ('{title}'): {summary}")
-
-        if summary_parts:
-            summary_context = "Chapter summaries:\n" + "\n\n".join(summary_parts)
-        else:
-            summary_context = "[No chapter summaries available]"
-
-        # --- Generate Overall Summary, Consolidate & Mark Book Complete ---
-        overall_summary_text = generate_overall_summary(
-            config, book_title, summary_context
-        )
-        save_summary_to_markdown(book_title, overall_summary_text, output_base_dir)
-        if consolidation_interval > 0 and recently_touched:
-            store.run_consolidation_pass(config, candidate_paths=recently_touched)
-        store.mark_book_complete(overall_summary_text or "")
-
-    logging.info("--- Generating Front Matter, Back Matter, and Marketing Content ---")
-    front_matter_content = generate_front_matter(
-        config,
-        book_title,
-        generation_params["author_name"],
-        writing_tone,
-        summary_context,
-    )
-
-    back_matter_content = generate_back_matter(
-        config,
-        book_title,
-        generation_params["author_name"],
-        generation_params["author_gender"],
-        writing_tone,
-        summary_context,
-    )
-
-    main_filename_stem = sanitize_filename(book_title)
-    if main_filename_stem != "sanitized_empty":
-        blurb_text = generate_book_blurb(
-            config, book_title, summary_context, writing_tone
-        )
-        assemble_marketing_docx(
-            config,
-            back_matter_content,
-            blurb_text,
-            summary_context,
-            main_filename_stem,
-            equation_image_dir,
-            output_base_dir,
-            overall_story=overall_story,
-            chapter_breakdown=chapters,
-        )
-    else:
-        logging.error(
-            f"Could not generate valid filename stem from title '{book_title}'. Skipping marketing DOCX."
+    if author_gender not in valid_genders:
+        logging.warning(
+            "Author gender '%s' is non-standard (%s); using it anyway.",
+            author_gender,
+            valid_genders,
         )
 
-    main_docx_filename = assemble_docx(
-        config,
-        front_matter_content,
-        body_matter,
-        back_matter_content,
-        book_title,
-        equation_image_dir,
-        output_base_dir,
-    )
-
-    end_time = time.time()
-    logging.info(
-        f"Fiction book generation process finished in {end_time - start_time:.2f} seconds."
-    )
-    if main_docx_filename:
-        logging.info(f"Main book saved as: {main_docx_filename}")
-    else:
-        logging.error("Main book DOCX file failed to save.")
+    gen_params["author_name"] = author_name
+    gen_params["author_gender"] = author_gender
+    logging.info("Author resolved: Name='%s', Gender='%s'.", author_name, author_gender)
+    return author_name, author_gender
 
 
-def run_generation_process_non_fiction(config, output_base_dir, equation_image_dir):
-    logging.info("Starting non-fiction book generation process...")
+def _build_prior_books_brief(vault_dir: pathlib.Path) -> str:
+    books_dir = vault_dir / "books"
+    if not books_dir.is_dir():
+        return ""
+    lines: list[str] = []
+    for book_md in sorted(books_dir.glob("*/book.md")):
+        try:
+            fm, body = split_frontmatter(book_md.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        title = str(fm.get("book_title") or fm.get("title") or book_md.parent.name)
+        form = str(fm.get("book_form") or "book")
+        summary = str(fm.get("summary") or "").strip()
+        if not summary:
+            summary = body.strip()[:240]
+        lines.append(f"- {title} ({form}): {summary}")
+    return "\n".join(lines)
+
+
+def run_generation_process(
+    config_path: str | None = None,
+    *,
+    config_override: dict[str, Any] | None = None,
+    memory_dir_override: str | pathlib.Path | None = None,
+    memory_store: BookMemoryStore | None = None,
+    assemble_only: bool = False,
+    stop_event: threading.Event | None = None,
+    topic_callback: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """
+    Runs the unified domain-agnostic agentic book generation pipeline (or
+    zero-LLM vault re-assembly when ``assemble_only=True``).
+    """
     start_time = time.time()
-    generation_params = config.get("generation_params", {})
-    book_title = generation_params.get("book_title")
-    writing_tone = generation_params.get("writing_tone")
-
-    # --- Generate Character List (if enabled) ---
-    generate_character_list(config, book_title)  # API call inside if enabled
-    # The result (or None) is stored in config['generation_params']['character_list']
-
-    # --- Generate Chapter Outline (potentially using characters) ---
-    # Prepare character context string
-    character_context_for_prompts = format_character_list_for_prompt(
-        config["generation_params"].get("character_list")
-    )
-
-    chapter_titles = generate_chapter_outline(config, character_context_for_prompts)
-
-    if chapter_titles:
-        formatted_outline = "\n".join(
-            f"{i + 1}. {title}" for i, title in enumerate(chapter_titles)
-        )
-        logging.info(f"Generated Chapter Outline:\n{formatted_outline}")
-    else:
-        logging.error("Chapter outline generation resulted in no titles. Exiting.")
-        sys.exit(1)  # Cannot proceed without chapters
-
-    # --- Pass 1: Generate Chapter Summaries ---
-    logging.info("--- Starting Pass 1: Generating Chapter Summaries ---")
-    chapter_summaries = {}
-    previous_summaries_list = []  # Keep track of summaries generated so far
-
-    for i, chap_title in enumerate(chapter_titles):
-        logging.info(f"--- Generating Summary for Chapter {i + 1}: {chap_title} ---")
-
-        # --- Create context string from previous summaries ---
-        previous_summaries_context = ""
-        if previous_summaries_list:
-            # Format the context clearly, e.g., as a list
-            context_parts = [
-                f"- Chapter {idx + 1}: {s}"
-                for idx, s in enumerate(previous_summaries_list)
-            ]
-            previous_summaries_context = "\n".join(context_parts)
-            logging.debug(
-                f"Providing context of {len(previous_summaries_list)} previous summaries for chapter '{chap_title}'."
-            )
-        # --- End context creation ---
-
-        # Pass the context to the generation function
-        summary = generate_chapter_summary(
-            config,
-            chap_title,
-            writing_tone,
-            previous_summaries_context,
-            character_context_for_prompts,
-        )
-        chapter_summaries[chap_title] = summary
-
-        # --- Add the generated summary to the list for the next iteration's context ---
-        # Only add valid, non-placeholder summaries to the context for subsequent chapters
-        cleaned_summary_for_context = summary.strip()
-        if cleaned_summary_for_context and not cleaned_summary_for_context.startswith(
-            "Placeholder summary"
-        ):
-            previous_summaries_list.append(cleaned_summary_for_context)
-        # --- End adding summary to list ---
-
-    # --- Prepare Summary Context for subsequent prompts ---
-    summary_context = "[No chapter summaries available]"  # Default
-    summary_parts = []
-    for i, chap_title in enumerate(chapter_titles):
-        summary = chapter_summaries.get(chap_title, "").strip()
-        if summary and not summary.startswith("Placeholder summary"):
-            summary_parts.append(f"Chapter {i + 1} ('{chap_title}'): {summary}")
-    if summary_parts:
-        summary_context = "Chapter summaries:\n" + "\n\n".join(summary_parts)
-        logging.debug(f"Generated summary context:\n{summary_context}")
-    else:
-        logging.error("No valid chapter summaries generated to create summary context.")
-
-    # --- Generate Overall Summary and Save to Markdown ---
-    overall_summary_text = generate_overall_summary(config, book_title, summary_context)
-    save_summary_to_markdown(book_title, overall_summary_text, output_base_dir)
-    # --- End Overall Summary Generation ---
-
-    # --- Generate Front/Back Matter & Marketing Content (using summaries) ---
-    logging.info("--- Generating Front Matter, Back Matter, and Marketing Content ---")
-    front_matter_content = generate_front_matter(
-        config,
-        book_title,
-        generation_params["author_name"],
-        writing_tone,
-        summary_context,
-    )  # Multiple API calls inside
-
-    back_matter_content = generate_back_matter(
-        config,
-        book_title,
-        generation_params["author_name"],
-        generation_params["author_gender"],
-        writing_tone,
-        summary_context,
-    )  # Multiple API calls inside
-
-    main_filename_stem = sanitize_filename(book_title)
-    if main_filename_stem != "sanitized_empty":
-        blurb_text = generate_book_blurb(
-            config, book_title, summary_context, writing_tone
-        )  # API call
-        assemble_marketing_docx(
-            config,
-            back_matter_content,
-            blurb_text,
-            summary_context,
-            main_filename_stem,
-            equation_image_dir,
-            output_base_dir,
-            overall_story=None,
-            chapter_breakdown=None,
-        )
-    else:
-        logging.error(
-            f"Could not generate valid filename stem from title '{book_title}'. Skipping marketing DOCX."
-        )
-
-    # --- Pass 2: Generate Section Content (using summaries) ---
-    logging.info("--- Starting Pass 2: Generating Section Content ---")
-    body_matter = {}
-    is_fiction_book = generation_params.get("is_fiction", False)
-
-    for i, chap_title in enumerate(chapter_titles):
-        logging.info(f"--- Processing Chapter {i + 1}: {chap_title} ---")
-        chapter_summary = chapter_summaries.get(
-            chap_title, f"Placeholder summary for chapter '{chap_title}'."
-        )
-        body_matter[chap_title] = []
-
-        if is_fiction_book:
-            logging.info(
-                f"Book is fiction. Generating content for chapter '{chap_title}' as a single block."
-            )
-            fiction_section_title = "Narrative"
-            chapter_content_as_single_block = generate_section_content(
-                config,
-                chap_title,
-                fiction_section_title,
-                1,
-                1,
-                chapter_summary,
-                writing_tone,
-                character_context_for_prompts,
-            )
-            body_matter[chap_title].append(
-                {
-                    "title": "",
-                    "content": chapter_content_as_single_block,
-                }
-            )
-            if (
-                not chapter_content_as_single_block
-                or "Content generation failed" in chapter_content_as_single_block
-            ):
-                logging.error(
-                    f"Content generation potentially failed for fiction chapter '{chap_title}' (treated as single section)."
-                )
-        else:
-            section_titles = generate_section_titles(
-                config,
-                chap_title,
-                chapter_summary,
-                chapter_titles,
-                chapter_summaries,
-                character_context_for_prompts,
-            )
-
-            if not section_titles:
-                logging.error(
-                    f"No section titles generated for chapter '{chap_title}'. Adding chapter summary as placeholder content."
-                )
-                body_matter[chap_title].append(
-                    {"title": "Chapter Overview", "content": chapter_summary}
-                )
-                continue
-            else:
-                formatted_sections = "\n".join(
-                    f"  {j + 1}. {title}" for j, title in enumerate(section_titles)
-                )
-                logging.info(
-                    f"Generated {len(section_titles)} section titles for chapter '{chap_title}':\n{formatted_sections}"
-                )
-
-            for j, sec_title in enumerate(section_titles):
-                section_content = generate_section_content(
-                    config,
-                    chap_title,
-                    sec_title,
-                    j + 1,
-                    len(section_titles),
-                    chapter_summary,
-                    writing_tone,
-                    character_context_for_prompts,
-                )
-                body_matter[chap_title].append(
-                    {"title": sec_title, "content": section_content}
-                )
-                if (
-                    not section_content
-                    or "Content generation failed" in section_content
-                ):
-                    logging.error(
-                        f"Content generation potentially failed for Chapter '{chap_title}', Section '{sec_title}'."
-                    )
-
-    logging.info("Finished generating all body matter.")
-
-    main_docx_filename = assemble_docx(
-        config,
-        front_matter_content,
-        body_matter,
-        back_matter_content,
-        book_title,
-        equation_image_dir,
-        output_base_dir,
-    )
-
-    end_time = time.time()
-    logging.info(
-        f"Book generation process finished in {end_time - start_time:.2f} seconds."
-    )
-    if main_docx_filename:
-        logging.info(f"Main book saved as: {main_docx_filename}")
-    else:
-        logging.error("Main book DOCX file failed to save.")
-
-
-def run_generation_process(config_path=None, *, memory_dir_override=None):
-    logging.info("Starting book generation process...")
-    start_time = time.time()
-    if config_path:
+    if config_override is not None:
+        config = normalise_and_validate_config(config_override)
+    elif config_path:
         config = load_config(config_path)
     else:
         config = load_config()
 
     api_settings = config.get("api_settings", {})
+    gen_params = config.setdefault("generation_params", {})
+    telemetry = RunTelemetry()
+    config["_telemetry"] = telemetry
 
-    # Validate provider configuration, credentials, and local server reachability upfront.
-    try:
-        verify_provider_connection(config)
-    except (ValueError, RuntimeError) as e:
-        logging.error(f"Provider verification failed: {e}")
-        sys.exit(1)
+    if not assemble_only:
+        try:
+            verify_provider_connection(config)
+        except (ValueError, RuntimeError) as exc:
+            logging.error("Provider verification failed: %s", exc)
+            sys.exit(1)
 
-    output_base_dir_str = config.get("output_dir", "output")
-    output_base_dir = pathlib.Path(output_base_dir_str)
-    try:
-        output_base_dir.mkdir(parents=True, exist_ok=True)
-        logging.info(f"Using output directory: {output_base_dir.resolve()}")
-    except Exception as e:
-        logging.error(
-            f"Failed to create output directory '{output_base_dir}': {e}. Exiting."
-        )
-        sys.exit(1)
+    if memory_store is None:
+        try:
+            verify_basic_memory(config)
+        except RuntimeError as exc:
+            logging.error("Basic Memory verification failed: %s", exc)
+            sys.exit(1)
+
+    output_base_dir = pathlib.Path(
+        str(config.get("output_dir") or "output/generated_books")
+    )
+    output_base_dir.mkdir(parents=True, exist_ok=True)
     config["output_dir_resolved"] = output_base_dir
 
-    base_cache_dir_from_config = api_settings.get("base_cache_dir", "api_cache")
-    pathlib.Path(base_cache_dir_from_config).mkdir(parents=True, exist_ok=True)
-    logging.info(f"Using base cache directory: {base_cache_dir_from_config}")
+    base_cache_dir = str(api_settings.get("base_cache_dir") or "output/api_cache")
+    pathlib.Path(base_cache_dir).mkdir(parents=True, exist_ok=True)
 
-    generation_params = config.setdefault("generation_params", {})
+    explicit_vault_str = str(
+        memory_dir_override or api_settings.get("memory_dir") or ""
+    ).strip()
+    explicit_vault_dir = (
+        pathlib.Path(explicit_vault_str).expanduser().resolve()
+        if explicit_vault_str
+        else None
+    )
 
-    if not generation_params.get("main_topic"):
-        logging.info(
-            "No 'main_topic' found in config. Attempting to auto-generate one."
+    main_topic = str(gen_params.get("main_topic") or "").strip()
+    if not main_topic and memory_store is not None:
+        main_topic = memory_store.book_title
+    if not main_topic and explicit_vault_dir is not None:
+        resumed_topic = (
+            _find_any_single_book_topic(explicit_vault_dir)
+            if assemble_only
+            else find_single_in_progress_book_topic(explicit_vault_dir)
         )
-        random_topic = generate_random_topic(config)
-        if random_topic:
-            generation_params["main_topic"] = random_topic
-            logging.info(f"Auto-generated main_topic: '{random_topic}'")
-        else:
-            logging.critical(
-                "Fatal: Failed to auto-generate random topic and none provided in config. Exiting."
+        if resumed_topic:
+            main_topic = resumed_topic
+            gen_params["main_topic"] = main_topic
+            logging.info(
+                "Resuming existing book from vault '%s': main_topic='%s'.",
+                explicit_vault_dir,
+                main_topic,
+            )
+
+    model_name = get_configured_model_name(config)
+    sanitised_model = sanitize_filename(model_name, 30)
+
+    if not main_topic:
+        if assemble_only:
+            logging.error(
+                "Cannot run --assemble-only without main_topic or an "
+                "identifiable book in the vault."
             )
             sys.exit(1)
-    else:
-        logging.info(
-            f"Using main_topic from config: '{generation_params['main_topic']}'"
+        temp_cache = pathlib.Path(base_cache_dir) / sanitised_model / "bootstrap"
+        temp_cache.mkdir(parents=True, exist_ok=True)
+        config["cache_dir"] = str(temp_cache)
+        universe_brief = (
+            _build_prior_books_brief(explicit_vault_dir)
+            if explicit_vault_dir is not None
+            else ""
         )
+        generated_topic = generate_random_topic(config, universe_context=universe_brief)
+        if not generated_topic:
+            logging.critical("Fatal: Failed to auto-generate main_topic.")
+            sys.exit(1)
+        main_topic = generated_topic
+        gen_params["main_topic"] = main_topic
+        logging.info("Auto-generated main_topic: '%s'", main_topic)
 
-    main_topic = generation_params["main_topic"]
-    sanitized_topic = sanitize_filename(main_topic, 64)
+    if topic_callback is not None:
+        try:
+            topic_callback(main_topic)
+        except Exception as exc:
+            logging.debug("topic_callback raised: %s", exc)
+
+    sanitised_topic = sanitize_filename(main_topic, 64)
     topic_hash = hashlib.sha1(main_topic.encode("utf-8")).hexdigest()[:8]
-    topic_dir_name = f"{sanitized_topic}_{topic_hash}"
+    topic_dir_name = f"{sanitised_topic}_{topic_hash}"
+    topic_cache_dir = pathlib.Path(base_cache_dir) / sanitised_model / topic_dir_name
+    topic_cache_dir.mkdir(parents=True, exist_ok=True)
+    config["cache_dir"] = str(topic_cache_dir)
 
-    model_name_for_cache = get_configured_model_name(config)
-    sanitized_model_name = sanitize_filename(model_name_for_cache, 30)
-    logging.info(f"Using model name for cache path: '{sanitized_model_name}'")
-
-    topic_specific_cache_dir = (
-        pathlib.Path(base_cache_dir_from_config) / sanitized_model_name / topic_dir_name
-    )
-    logging.info(f"Topic-specific cache directory set to: {topic_specific_cache_dir}")
-    config["cache_dir"] = str(topic_specific_cache_dir)
-    topic_specific_cache_dir.mkdir(parents=True, exist_ok=True)
+    equation_image_dir = topic_cache_dir / "equation_images"
+    equation_image_dir.mkdir(parents=True, exist_ok=True)
 
     resolved_memory_dir = resolve_memory_dir(
         config, memory_dir_override=memory_dir_override
     )
-    logging.info("Basic Memory vault directory set to: %s", resolved_memory_dir)
+    logging.info("Basic Memory vault directory: %s", resolved_memory_dir)
 
-    equation_image_dir = topic_specific_cache_dir / "equation_images"
-    equation_image_dir.mkdir(parents=True, exist_ok=True)
-    logging.info(f"Equation image directory set to: {equation_image_dir}")
-
-    if not generation_params.get("setting"):
-        logging.info("No 'setting' found in config. Attempting to auto-generate one.")
-        generated_setting = generate_setting(config)
-        if generated_setting:
-            generation_params["setting"] = generated_setting
-            logging.info(f"Auto-generated setting: '{generated_setting[:100]}...'")
-        else:
-            logging.error("Failed to auto-generate setting. Using placeholder.")
-            generation_params["setting"] = "[Setting Generation Failed]"
-    else:
-        logging.info(
-            f"Using setting from config: '{generation_params['setting'][:100]}...'"
-        )
-
-    generation_params.setdefault(
-        "setting", "[No Setting Provided or Generation Failed]"
+    book_slug = (
+        memory_store.book_slug
+        if memory_store is not None
+        else compute_book_slug(main_topic)
     )
-    logging.info(f"Final setting being used: '{generation_params['setting'][:100]}...'")
+    initial_title = str(gen_params.get("book_title") or main_topic).strip()
 
-    author_name = generation_params.get("author_name", "").strip()
-    author_gender = generation_params.get("author_gender", "").strip().lower()
-    valid_genders = ["male", "female", "other"]
-
-    if not author_name and not author_gender:
-        logging.info("Author name and gender missing. Generating both...")
-        generated_gender = generate_random_gender(config)
-        logging.info(f"Randomly selected gender: {generated_gender}")
-        generated_name = generate_random_name(config, generated_gender)
-        if generated_name:
-            author_name = generated_name
-            author_gender = generated_gender
-            generation_params["author_name"] = author_name
-            generation_params["author_gender"] = author_gender
-            logging.info(
-                f"Generated Author: Name='{author_name}', Gender='{author_gender}'"
-            )
-        else:
-            logging.critical(
-                "Fatal: Failed to generate author name when both name and gender were missing. Exiting."
-            )
-            sys.exit(1)
-
-    elif not author_name:
-        logging.info(
-            f"Author name missing. Generating name for specified gender: '{author_gender}'..."
-        )
-        if author_gender not in valid_genders:
-            logging.error(
-                f"Provided gender '{author_gender}' is not standard ({valid_genders}). Attempting name generation anyway."
-            )
-
-        generated_name = generate_random_name(config, author_gender)
-        if generated_name:
-            author_name = generated_name
-            generation_params["author_name"] = author_name
-            logging.info(
-                f"Generated Author Name: '{author_name}' (Gender was '{author_gender}')"
-            )
-        else:
-            logging.critical(
-                f"Fatal: Failed to generate author name for gender '{author_gender}'. Exiting."
-            )
-            sys.exit(1)
-
-    elif not author_gender:
-        logging.info(
-            f"Author gender missing. Attempting to determine gender from name: '{author_name}'..."
-        )
-        determined_gender = determine_gender_from_name(config, author_name)
-        if determined_gender:
-            author_gender = determined_gender
-            generation_params["author_gender"] = author_gender
-            logging.info(
-                f"Determined Author Gender: '{author_gender}' (Name was '{author_name}')"
-            )
-        else:
-            logging.error(
-                f"Could not determine gender for '{author_name}'. Falling back to 'other'."
-            )
-            author_gender = "other"
-            generation_params["author_gender"] = author_gender
-
+    if memory_store is not None:
+        store_ctx: Any = contextlib.nullcontext(memory_store)
     else:
-        logging.info(f"Using Author Name from config: '{author_name}'")
-        if author_gender not in valid_genders:
-            logging.error(
-                f"Author gender ('{author_gender}') from config is not standard ({valid_genders}). Using it anyway."
-            )
-        logging.info(f"Using Author Gender from config: '{author_gender}'")
-
-    if not generation_params.get("author_name"):
-        logging.critical(
-            "Fatal: Author name is still missing after processing. Exiting."
+        store_ctx = BookMemoryStore.open_mcp(
+            config,
+            book_slug=book_slug,
+            book_title=initial_title,
+            memory_dir_override=memory_dir_override,
         )
-        sys.exit(1)
-    if not generation_params.get("author_gender"):
-        logging.critical(
-            "Fatal: Author gender is still missing after processing. Exiting."
-        )
-        sys.exit(1)
 
-    logging.info(
-        f"Final Author Details: Name='{generation_params['author_name']}', Gender='{generation_params['author_gender']}'"
-    )
-    writing_tone = generation_params.get("writing_tone", "").strip()
-
-    if not writing_tone:
-        logging.info(
-            "No 'writing_tone' found or it was empty in config. Attempting to auto-generate one."
-        )
-        is_fiction = generation_params.get("is_fiction", False)
-        generated_tone = generate_writing_tone(config, is_fiction=is_fiction)
-        if generated_tone:
-            writing_tone = generated_tone
-            generation_params["writing_tone"] = generated_tone
-            logging.info(f"Auto-generated writing tone: '{writing_tone}'")
-        else:
-            writing_tone = DEFAULT_WRITING_TONE
-            generation_params["writing_tone"] = writing_tone
-            logging.error(
-                f"Failed to auto-generate writing tone. Using default: '{writing_tone}'"
-            )
+    if not assemble_only:
+        author_name, author_gender = _bootstrap_author(config)
     else:
-        logging.info(f"Using writing_tone from config: '{writing_tone}'")
+        author_name = str(gen_params.get("author_name") or "Author").strip()
+        author_gender = str(gen_params.get("author_gender") or "other").strip().lower()
 
-    if not writing_tone:
-        writing_tone = DEFAULT_WRITING_TONE
-        generation_params["writing_tone"] = writing_tone
-        logging.error(
-            f"Writing tone was still empty after checks. Using default: '{writing_tone}'"
-        )
-
-    logging.info(f"Final writing tone being used: '{writing_tone}'")
-    book_title_from_config = generation_params.get("book_title", "").strip()
-
-    if book_title_from_config:
-        book_title = book_title_from_config
-        logging.info(f"Using Book Title from config: '{book_title}'")
-    else:
-        logging.info(
-            "No 'book_title' found in config or it was empty. Attempting to auto-generate one."
-        )
-        book_title = generate_book_title(config)
-        logging.info(f"Successfully auto-generated Book Title: {book_title}")
-        generation_params["book_title"] = book_title
-
-    is_book_non_fiction(config, book_title)
-
-    if generation_params.get("is_fiction", False):
-        logging.info(
-            "Book '%s' has been identified as fiction. Verifying Basic Memory "
-            "and starting fiction generation pipeline.",
-            book_title,
-        )
+    with store_ctx as store:
         try:
-            verify_basic_memory(config)
-        except RuntimeError as e:
-            logging.error("Basic Memory verification failed: %s", e)
-            sys.exit(1)
-        run_generation_process_fiction(config, output_base_dir, equation_image_dir)
-    else:
-        logging.info(
-            f"Book '{book_title}' has been identified as non-fiction. Starting non-fiction generation pipeline."
-        )
-        run_generation_process_non_fiction(config, output_base_dir, equation_image_dir)
+            if assemble_only:
+                if not store.has_initialised_book():
+                    logging.error(
+                        "No initialised book found for '%s' in '%s'.",
+                        book_slug,
+                        resolved_memory_dir,
+                    )
+                    sys.exit(1)
+                emitted = assemble_from_vault(
+                    config,
+                    store,
+                    output_base_dir,
+                    equation_image_dir,
+                    telemetry=telemetry,
+                )
+                return {
+                    "status": "assembled",
+                    "main_topic": main_topic,
+                    "book_title": store.book_title,
+                    "memory_dir": resolved_memory_dir,
+                    **emitted,
+                }
 
-    end_time = time.time()
-    logging.info(
-        f"Book generation process finished in {end_time - start_time:.2f} seconds."
-    )
+            # --- Phase 1: Book Architect ---
+            check_stop_requested(stop_event)
+            if not store.has_initialised_book():
+                run_book_architect(config, store, telemetry=telemetry)
+
+            meta = store.load_book_metadata()
+            book_title = str(
+                meta.get("book_title")
+                or gen_params.get("book_title")
+                or store.book_title
+            )
+            store.book_title = book_title
+            gen_params["book_title"] = book_title
+            writing_tone = str(
+                meta.get("writing_tone")
+                or gen_params.get("writing_tone")
+                or DEFAULT_WRITING_TONE
+            )
+            gen_params["writing_tone"] = writing_tone
+            if meta.get("setting"):
+                gen_params["setting"] = str(meta["setting"])
+
+            # Completed-book re-run guard
+            if store.is_book_complete():
+                logging.info(
+                    "Book '%s' is already marked complete in Basic Memory; "
+                    "skipping Phases 1-2 and refreshing Phase 3 assembly.",
+                    book_title,
+                )
+                emitted = assemble_from_vault(
+                    config,
+                    store,
+                    output_base_dir,
+                    equation_image_dir,
+                    telemetry=telemetry,
+                )
+                return {
+                    "status": "complete",
+                    "main_topic": main_topic,
+                    "book_title": book_title,
+                    "memory_dir": resolved_memory_dir,
+                    "telemetry": telemetry,
+                    **emitted,
+                }
+
+            # --- Phase 2: Editorial, Writing, Critique & Memory Loop ---
+            if not store.is_manuscript_complete():
+                completed_chapters, active_plan = store.reconstruct_book_progress()
+                effective_max = int(gen_params.get("effective_max_chapters") or 60)
+                max_rev = int(gen_params.get("max_revision_rounds") or 0)
+                consolidation_interval = get_consolidation_interval(config)
+                recently_touched: list[str] = []
+
+                while True:
+                    check_stop_requested(stop_event)
+                    if active_plan is None:
+                        if len(completed_chapters) >= effective_max:
+                            logging.warning(
+                                "Reached effective_max_chapters (%d); "
+                                "completing manuscript.",
+                                effective_max,
+                            )
+                            store.mark_manuscript_complete(
+                                "Maximum chapter ceiling reached."
+                            )
+                            break
+
+                        decision, payload = decide_next_step(
+                            config,
+                            store,
+                            completed_chapters,
+                            telemetry=telemetry,
+                        )
+                        if decision == "finish":
+                            break
+                        if not isinstance(payload, ChapterPlan):
+                            raise RuntimeError(
+                                "Editorial Director returned invalid plan."
+                            )
+                        active_plan = payload
+
+                    if active_plan.stage == "planned":
+                        check_stop_requested(stop_event)
+                        write_chapter(
+                            config,
+                            store,
+                            active_plan,
+                            completed_chapters,
+                            telemetry=telemetry,
+                            stop_event=stop_event,
+                        )
+                        active_plan = store.update_chapter_plan_stage(
+                            active_plan.chapter_num, "drafted"
+                        )
+
+                    if active_plan.stage in ("drafted", "revising"):
+                        sections_prose = store.load_chapter_sections_prose(active_plan)
+                        if max_rev > 0:
+                            prior_crit = store.load_latest_critique(
+                                active_plan.chapter_num
+                            )
+                            if (
+                                active_plan.stage == "revising"
+                                and prior_crit is not None
+                                and prior_crit.verdict == "revise"
+                            ):
+                                check_stop_requested(stop_event)
+                                sections_prose = revise_chapter(
+                                    config,
+                                    store,
+                                    active_plan,
+                                    sections_prose,
+                                    prior_crit,
+                                    completed_chapters,
+                                    telemetry=telemetry,
+                                    stop_event=stop_event,
+                                )
+                                active_plan = store.update_chapter_plan_stage(
+                                    active_plan.chapter_num,
+                                    "drafted",
+                                    revision_round=prior_crit.round_num,
+                                )
+
+                            round_num = active_plan.revision_round + 1
+                            while round_num <= max_rev + 1:
+                                check_stop_requested(stop_event)
+                                critique = critique_chapter(
+                                    config,
+                                    store,
+                                    active_plan,
+                                    sections_prose,
+                                    completed_chapters,
+                                    round_num,
+                                    equation_image_dir=equation_image_dir,
+                                    prior_critique=prior_crit,
+                                    telemetry=telemetry,
+                                )
+                                prior_crit = critique
+                                if critique.verdict == "approve" or round_num > max_rev:
+                                    break
+                                active_plan = store.update_chapter_plan_stage(
+                                    active_plan.chapter_num,
+                                    "revising",
+                                    revision_round=round_num,
+                                )
+                                check_stop_requested(stop_event)
+                                sections_prose = revise_chapter(
+                                    config,
+                                    store,
+                                    active_plan,
+                                    sections_prose,
+                                    critique,
+                                    completed_chapters,
+                                    telemetry=telemetry,
+                                    stop_event=stop_event,
+                                )
+                                active_plan = store.update_chapter_plan_stage(
+                                    active_plan.chapter_num,
+                                    "drafted",
+                                    revision_round=round_num,
+                                )
+                                round_num += 1
+
+                        active_plan = store.update_chapter_plan_stage(
+                            active_plan.chapter_num, "reviewed"
+                        )
+
+                    if active_plan.stage == "reviewed":
+                        check_stop_requested(stop_event)
+                        sections_prose = store.load_chapter_sections_prose(active_plan)
+                        summary_text = summarise_chapter(
+                            config,
+                            store,
+                            active_plan,
+                            sections_prose,
+                            telemetry=telemetry,
+                        )
+                        store.save_chapter_summary(
+                            active_plan.chapter_num,
+                            active_plan.title,
+                            summary_text,
+                        )
+                        active_plan = store.update_chapter_plan_stage(
+                            active_plan.chapter_num, "complete"
+                        )
+                        reconstructed, _ = store.reconstruct_book_progress()
+                        completed_chapters = reconstructed
+                        latest = completed_chapters[-1]
+                        upd_stats = store.update_book_memory_after_chapter(
+                            config,
+                            latest.title,
+                            latest.full_prose,
+                            latest.chapter_num,
+                            sections=latest.sections,
+                            telemetry=telemetry,
+                        )
+                        recently_touched.extend(upd_stats.get("paths", []))
+
+                        if (
+                            consolidation_interval > 0
+                            and latest.chapter_num % consolidation_interval == 0
+                            and recently_touched
+                        ):
+                            store.run_consolidation_pass(
+                                config,
+                                candidate_paths=recently_touched,
+                                telemetry=telemetry,
+                            )
+                            recently_touched.clear()
+
+                        active_plan = None
+
+                if consolidation_interval > 0 and recently_touched:
+                    store.run_consolidation_pass(
+                        config,
+                        candidate_paths=recently_touched,
+                        telemetry=telemetry,
+                    )
+
+            # --- Phase 3: Structure, Publishing & Assembly ---
+            completed_chapters, _ = store.reconstruct_book_progress()
+            check_stop_requested(stop_event)
+            overall_summary = generate_overall_summary(
+                config, store, book_title, completed_chapters, telemetry=telemetry
+            )
+            summary_path = save_summary_to_markdown(
+                book_title, overall_summary, output_base_dir
+            )
+
+            check_stop_requested(stop_event)
+            structure, pub_plan = plan_structure_and_publishing(
+                config, store, completed_chapters, telemetry=telemetry
+            )
+            gen_params["book_subtitle"] = pub_plan.book_subtitle
+            summary_context = _build_summary_context(completed_chapters)
+
+            front_matter = generate_front_matter(
+                config,
+                store,
+                pub_plan,
+                book_title,
+                author_name,
+                writing_tone,
+                summary_context,
+                telemetry=telemetry,
+                stop_event=stop_event,
+            )
+            back_matter = generate_back_matter(
+                config,
+                store,
+                pub_plan,
+                book_title,
+                author_name,
+                author_gender,
+                writing_tone,
+                summary_context,
+                telemetry=telemetry,
+                stop_event=stop_event,
+            )
+            blurb_text = generate_book_blurb(
+                config,
+                store,
+                book_title,
+                summary_context,
+                writing_tone,
+                telemetry=telemetry,
+            )
+
+            emitted = _emit_outputs(
+                config,
+                store,
+                front_matter,
+                completed_chapters,
+                back_matter,
+                blurb_text,
+                summary_context,
+                book_title,
+                equation_image_dir,
+                output_base_dir,
+                structure=structure,
+                telemetry=telemetry,
+            )
+            store.mark_book_complete(overall_summary, telemetry=telemetry)
+
+            elapsed = time.time() - start_time
+            logging.info(
+                "Book generation finished in %.2f seconds.\n%s",
+                elapsed,
+                format_telemetry_summary(telemetry),
+            )
+            return {
+                "status": "complete",
+                "main_topic": main_topic,
+                "book_title": book_title,
+                "memory_dir": resolved_memory_dir,
+                "summary_path": summary_path,
+                "telemetry": telemetry,
+                **emitted,
+            }
+
+        except GenerationPausedError:
+            logging.warning(
+                "Generation paused cleanly at checkpoint (topic='%s', "
+                "vault='%s'). Re-run the same command to resume.",
+                main_topic,
+                resolved_memory_dir,
+            )
+            return {
+                "status": "paused",
+                "main_topic": main_topic,
+                "book_title": store.book_title,
+                "memory_dir": resolved_memory_dir,
+                "telemetry": telemetry,
+            }

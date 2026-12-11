@@ -1,3 +1,7 @@
+"""Offline unit tests for Tau LLM API, provider probing, compaction, and telemetry."""
+
+from __future__ import annotations
+
 import asyncio
 import contextlib
 import io
@@ -5,8 +9,16 @@ import json
 import pathlib
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+from tau_agent import (
+    AssistantMessage,
+    TextContent,
+    ToolCall,
+    Usage,
+    UsageCost,
+)
+from tau_agent.harness import AgentHarness
 from tau_ai import (
     AssistantDoneEvent,
     AssistantErrorEvent,
@@ -16,14 +28,7 @@ from tau_ai import (
     ThinkingDeltaEvent,
 )
 from tau_ai.openai_compatible import _apply_chat_reasoning
-from tau_agent import (
-    AssistantMessage,
-    TextContent,
-    ToolCall,
-    Usage,
-    UsageCost,
-)
-from tau_agent.harness import AgentHarness
+from tau_coding.context_window import COMPACTION_SUMMARY_PREFIX
 from tau_coding.credentials import FileCredentialStore
 from tau_coding.provider_config import (
     ProviderConfigError,
@@ -41,21 +46,27 @@ from src.llm.api import (
 )
 from src.llm.provider import (
     build_model_provider,
+    detect_context_window,
     get_available_provider_names,
     get_configured_model_name,
     get_credential_store,
     normalize_local_base_url,
     verify_provider_connection,
 )
+from src.llm.telemetry import RunTelemetry, format_telemetry_summary
 
 
 def _partial() -> AssistantMessage:
-    """Minimal placeholder partial message for provider delta events."""
     return AssistantMessage(content=[])
 
 
-def _text_stream(text: str, reasoning: str = "") -> list:
-    """Builds a one-turn FakeProvider stream emitting the given text."""
+def _text_stream(
+    text: str,
+    reasoning: str = "",
+    *,
+    input_tokens: int = 11,
+    output_tokens: int = 7,
+) -> list:
     events = [AssistantStartEvent(partial=_partial())]
     if reasoning:
         events.append(
@@ -69,10 +80,10 @@ def _text_stream(text: str, reasoning: str = "") -> list:
                 content=[TextContent(text=text)],
                 stop_reason="stop",
                 usage=Usage(
-                    input=11,
-                    output=7,
+                    input=input_tokens,
+                    output=output_tokens,
                     reasoning=3,
-                    total_tokens=21,
+                    total_tokens=input_tokens + output_tokens + 3,
                     cost=UsageCost(total=0.00042),
                 ),
             ),
@@ -81,11 +92,22 @@ def _text_stream(text: str, reasoning: str = "") -> list:
     return events
 
 
-def _tool_call_stream(tool_name: str, arguments: dict, call_id: str = "call_1") -> list:
-    """Builds a FakeProvider stream emitting a single tool call turn."""
+def _tool_call_stream(
+    tool_name: str,
+    arguments: dict,
+    call_id: str = "call_1",
+    *,
+    input_tokens: int = 10,
+) -> list:
     message = AssistantMessage(
         content=[ToolCall(id=call_id, name=tool_name, arguments=arguments)],
         stop_reason="toolUse",
+        usage=Usage(
+            input=input_tokens,
+            output=5,
+            total_tokens=input_tokens + 5,
+            cost=UsageCost(total=0.0001),
+        ),
     )
     return [
         AssistantStartEvent(partial=_partial()),
@@ -94,12 +116,13 @@ def _tool_call_stream(tool_name: str, arguments: dict, call_id: str = "call_1") 
 
 
 def _error_stream(reason: str = "error") -> list:
-    """Builds a FakeProvider stream emitting an assistant error."""
     return [
         AssistantErrorEvent(
             reason=reason,
             error=AssistantMessage(
-                content=[], stop_reason="error", error_message="simulated failure"
+                content=[],
+                stop_reason="error",
+                error_message="simulated failure",
             ),
         )
     ]
@@ -193,9 +216,6 @@ class TestProviderHelpers(unittest.TestCase):
         config = self._config()
         store = get_credential_store(config)
         self.assertEqual(store.path, self.credentials_file)
-
-        # The store must never fall back to ~/.tau/: patch the default path
-        # resolver so any implicit use raises.
         with patch(
             "tau_coding.credentials.credentials_path",
             side_effect=AssertionError("~/.tau/ must not be used"),
@@ -207,7 +227,6 @@ class TestProviderHelpers(unittest.TestCase):
     def test_get_credential_store_default_path(self):
         config = {"api_settings": {"provider": "llama_cpp"}}
         store = get_credential_store(config)
-        # Relative default resolves against the project root.
         self.assertEqual(store.path.name, "tau_credentials.json")
         self.assertTrue(store.path.is_absolute())
         self.assertEqual(store.path.parent, pathlib.Path(__file__).resolve().parents[1])
@@ -219,7 +238,7 @@ class TestProviderHelpers(unittest.TestCase):
         )
         self.assertEqual(
             get_configured_model_name({"api_settings": {"provider": "openai"}}),
-            "gpt-5.4",  # openai catalog default_model
+            "gpt-5.4",
         )
         self.assertEqual(
             get_configured_model_name({"api_settings": {"provider": "llama_cpp"}}),
@@ -289,7 +308,6 @@ class TestProviderHelpers(unittest.TestCase):
         finally:
             asyncio.run(provider.aclose())
 
-        # thinking_level "off" or empty disables reasoning effort.
         for level in ("off", ""):
             provider_off, _ = build_model_provider(self._config(thinking_level=level))
             try:
@@ -338,7 +356,6 @@ class TestProviderHelpers(unittest.TestCase):
         store.set("openai", "sk-openai-test")
         store.set("anthropic", "sk-ant-test")
         store.set("google", "gemini-test")
-
         with patch(
             "tau_coding.credentials.credentials_path",
             side_effect=AssertionError("~/.tau/ must not be used"),
@@ -348,12 +365,11 @@ class TestProviderHelpers(unittest.TestCase):
                     self._config(provider=provider_name, model="")
                 )
                 try:
-                    self.assertTrue(model)  # catalog default_model resolved
+                    self.assertTrue(model)
                 finally:
                     asyncio.run(provider.aclose())
 
     def test_catalog_provider_missing_key_raises(self):
-        # Hermetic: ensure no ambient environment credentials mask the check.
         with patch.dict(
             "os.environ",
             {"OPENAI_API_KEY": "", "ANTHROPIC_API_KEY": "", "GEMINI_API_KEY": ""},
@@ -373,10 +389,7 @@ class TestProviderHelpers(unittest.TestCase):
         finally:
             asyncio.run(provider.aclose())
 
-    def test_catalog_provider_model_validation_still_applies_without_override(self):
-        # Guard: build_model_provider appends unknown models, so validation
-        # must pass; a raw create_model_provider call without the override
-        # would raise ProviderConfigError.
+    def test_catalog_provider_model_validation_still_applies(self):
         FileCredentialStore(path=self.credentials_file).set("openai", "sk-test")
         store = get_credential_store(self._config(provider="openai"))
         cfg = provider_config_from_catalog_entry("openai")
@@ -403,13 +416,75 @@ class TestProviderHelpers(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 verify_provider_connection(config)
         message = str(ctx.exception)
-        self.assertIn("could not be initialized", message)
+        self.assertIn("could not be initialised", message)
         self.assertIn("tau_credentials", message)
 
     def test_verify_provider_connection_unsupported_provider(self):
         config = self._config(provider="bogus")
         with self.assertRaises(ValueError):
             verify_provider_connection(config)
+
+    def test_detect_context_window_override_and_catalogue(self):
+        cw, src = detect_context_window(self._config(context_window=65536))
+        self.assertEqual(cw, 65536)
+        self.assertIn("override", src)
+
+        cw_cat, src_cat = detect_context_window(
+            {"api_settings": {"provider": "openai", "model": "gpt-4.1"}}
+        )
+        self.assertEqual(cw_cat, 1047576)
+        self.assertIn("catalogue", src_cat)
+
+    def test_detect_context_window_llama_cpp_props_and_slots(self):
+        def _resp(status: int, data):
+            m = MagicMock()
+            m.status_code = status
+            m.json.return_value = data
+            return m
+
+        with patch(
+            "src.llm.provider.httpx.get",
+            return_value=_resp(200, {"default_generation_settings": {"n_ctx": 49152}}),
+        ):
+            cw, src = detect_context_window(
+                self._config(base_url="http://localhost:11434/v1")
+            )
+            self.assertEqual(cw, 49152)
+            self.assertIn("/props", src)
+
+        with patch(
+            "src.llm.provider.httpx.get",
+            side_effect=[
+                _resp(404, {}),
+                _resp(200, [{"id": 0, "n_ctx": 16384}]),
+            ],
+        ):
+            cw_slots, src_slots = detect_context_window(
+                self._config(base_url="http://localhost:11434/v1")
+            )
+            self.assertEqual(cw_slots, 16384)
+            self.assertIn("/slots", src_slots)
+
+    def test_detect_context_window_ollama_and_fallback(self):
+        m = MagicMock()
+        m.status_code = 200
+        m.json.return_value = {
+            "parameters": "temperature 0.7\nnum_ctx 24576",
+            "model_info": {"qwen.context_length": 32768},
+        }
+        with patch("src.llm.provider.httpx.post", return_value=m):
+            cw, src = detect_context_window(
+                self._config(provider="ollama", base_url="http://localhost:11434/v1")
+            )
+            self.assertEqual(cw, 24576)
+            self.assertIn("ollama", src)
+
+        # Safe fallback when unreachable
+        cw_fb, src_fb = detect_context_window(
+            self._config(base_url="http://127.0.0.1:1/v1")
+        )
+        self.assertEqual(cw_fb, 32768)
+        self.assertIn("fallback", src_fb)
 
 
 class TestRunTauAgentAsync(unittest.TestCase):
@@ -432,20 +507,20 @@ class TestRunTauAgentAsync(unittest.TestCase):
 
     def test_single_turn_streaming_with_thinking(self):
         fake = FakeProvider([_text_stream("Once upon a time.", reasoning="Hmm...")])
+        telemetry = RunTelemetry()
         result = asyncio.run(
             _run_tau_agent_async(
                 "Write a story.",
                 self._config(),
                 provider_override=fake,
+                telemetry=telemetry,
+                stage="writer",
             )
         )
         self.assertEqual(result, "Once upon a time.")
-        self.assertEqual(len(fake.calls), 1)
-        model, system, messages, tools = fake.calls[0]
-        self.assertEqual(model, "qwen4:Q8")
-        self.assertEqual(system, "")
-        self.assertEqual(tools, [])
-        self.assertEqual(messages[-1].role, "user")
+        self.assertEqual(telemetry.total_calls, 1)
+        self.assertEqual(telemetry.stages["writer"].input_tokens, 11)
+        self.assertIn("writer", format_telemetry_summary(telemetry))
 
     def test_system_prompt_passed_to_harness(self):
         fake = FakeProvider([_text_stream("Hello!")])
@@ -477,45 +552,180 @@ class TestRunTauAgentAsync(unittest.TestCase):
             )
         self.assertIn("simulated failure", str(ctx.exception))
 
-    def test_multi_turn_tool_execution(self):
+    def test_multi_turn_tool_execution_and_completion_nudge(self):
         from tau_agent import AgentTool, AgentToolResult
 
-        executed: list[dict] = []
+        done = {"ok": False}
 
-        async def echo_tool(tool_call_id, arguments, signal=None, on_update=None):
-            executed.append(dict(arguments))
-            return AgentToolResult(content=[TextContent(text="Alice, Bob")])
+        async def finish_fn(tool_call_id, arguments, signal=None, on_update=None):
+            done["ok"] = True
+            return AgentToolResult(content=[TextContent(text="committed")])
 
         tool = AgentTool(
-            name="list_characters",
-            label="List",
-            description="Lists characters.",
+            name="commit_step",
+            label="Commit",
+            description="Commits step.",
             parameters={"type": "object", "properties": {}},
-            execute_fn=echo_tool,
+            execute_fn=finish_fn,
         )
+        # First turn forgets to call commit_step; nudge recovers it!
         fake = FakeProvider(
             [
-                _tool_call_stream("list_characters", {}),
-                _text_stream("The characters are Alice and Bob."),
+                _text_stream("Thinking aloud without calling tool."),
+                _tool_call_stream("commit_step", {}),
+                _text_stream("Done properly."),
             ]
         )
         result = asyncio.run(
             _run_tau_agent_async(
-                "Write.",
+                "Commit.",
                 self._config(),
                 tools=[tool],
-                max_turns=8,
+                completion_check=lambda: (
+                    None if done["ok"] else "Please call commit_step now."
+                ),
+                max_nudges=2,
                 provider_override=fake,
             )
         )
-        self.assertEqual(result, "The characters are Alice and Bob.")
-        self.assertEqual(len(executed), 1)
-        self.assertEqual(len(fake.calls), 2)
-        # The second provider call must include the tool result message.
-        second_messages = fake.calls[1][2]
-        self.assertEqual(
-            [m.role for m in second_messages], ["user", "assistant", "toolResult"]
+        self.assertTrue(done["ok"])
+        self.assertEqual(result, "Done properly.")
+        self.assertEqual(len(fake.calls), 3)
+
+    def test_duplicate_tool_call_loop_detector(self):
+        from tau_agent import AgentTool, AgentToolResult
+
+        async def search_fn(tool_call_id, arguments, signal=None, on_update=None):
+            return AgentToolResult(content=[TextContent(text="result")])
+
+        tool = AgentTool(
+            name="bm_search",
+            label="Search",
+            description="Search.",
+            parameters={"type": "object", "properties": {}},
+            execute_fn=search_fn,
         )
+        fake = FakeProvider(
+            [
+                _tool_call_stream("bm_search", {"query": "same"}, "c1"),
+                _tool_call_stream("bm_search", {"query": "same"}, "c2"),
+                _tool_call_stream("bm_search", {"query": "same"}, "c3"),
+                _text_stream("Stopped repeating."),
+            ]
+        )
+        result = asyncio.run(
+            _run_tau_agent_async(
+                "Search.",
+                self._config(),
+                tools=[tool],
+                max_turns=None,
+                provider_override=fake,
+            )
+        )
+        self.assertEqual(result, "Stopped repeating.")
+        # On the 4th call (after c3 was intercepted), toolResult contains LOOP_DETECTED.
+        last_msgs = fake.calls[-1][2]
+        tool_texts = [m.text for m in last_msgs if m.role == "toolResult"]
+        self.assertTrue(any("LOOP_DETECTED" in t for t in tool_texts))
+
+    def test_tiered_context_compaction_and_read_gate(self):
+        from tau_agent import AgentTool, AgentToolResult
+
+        big_payload = "X" * 1000
+
+        async def read_fn(tool_call_id, arguments, signal=None, on_update=None):
+            return AgentToolResult(content=[TextContent(text=big_payload)])
+
+        async def write_fn(tool_call_id, arguments, signal=None, on_update=None):
+            return AgentToolResult(content=[TextContent(text="saved")])
+
+        bm_read = AgentTool(
+            name="bm_read",
+            label="Read",
+            description="Read.",
+            parameters={"type": "object", "properties": {}},
+            execute_fn=read_fn,
+        )
+        plan_tool = AgentTool(
+            name="plan_next_chapter",
+            label="Plan",
+            description="Plan.",
+            parameters={"type": "object", "properties": {}},
+            execute_fn=write_fn,
+        )
+
+        # Tier 1 (>= 70% of 1000 = 700) across 3 turns prunes earliest toolResult
+        cfg_t1 = self._config(context_window=1000)
+        fake_t1 = FakeProvider(
+            [
+                _tool_call_stream("bm_read", {"id": "1"}, "c1", input_tokens=200),
+                _tool_call_stream("bm_read", {"id": "2"}, "c2", input_tokens=300),
+                _tool_call_stream("bm_read", {"id": "3"}, "c3", input_tokens=760),
+                _text_stream("Finished with Tier 1 pruning."),
+            ]
+        )
+        res_t1 = asyncio.run(
+            _run_tau_agent_async(
+                "Initial prompt.",
+                cfg_t1,
+                tools=[bm_read, plan_tool],
+                provider_override=fake_t1,
+            )
+        )
+        self.assertEqual(res_t1, "Finished with Tier 1 pruning.")
+        msgs_after_t1 = fake_t1.calls[-1][2]
+        self.assertEqual(msgs_after_t1[0].text, "Initial prompt.")
+        self.assertTrue(
+            any(
+                "[Compacted earlier bm_read result" in getattr(m, "text", "")
+                for m in msgs_after_t1
+            )
+        )
+
+        # Tier 2 (>= 85% of 1000 = 850) + Tier 3 read gate
+        cfg_t2 = self._config(context_window=1000)
+        fake_t2 = FakeProvider(
+            [
+                _tool_call_stream("bm_read", {"id": "a"}, "ca", input_tokens=200),
+                _tool_call_stream("bm_read", {"id": "b"}, "cb", input_tokens=900),
+                # Compaction summary call consumed here:
+                _text_stream("Summary of early turn."),
+                # Compaction #2 completes max_compactions=2; next over-limit turn
+                # activates Tier 3 read-tool gate for subsequent reads.
+                _tool_call_stream("bm_read", {"id": "c"}, "cc", input_tokens=900),
+                _text_stream("Summary 2."),
+                _tool_call_stream("bm_read", {"id": "d"}, "cd", input_tokens=950),
+                _tool_call_stream("bm_read", {"id": "e"}, "ce", input_tokens=950),
+                _tool_call_stream(
+                    "plan_next_chapter", {"title": "Ch"}, "cp", input_tokens=950
+                ),
+                _text_stream("Finished despite context pressure."),
+            ]
+        )
+        res_t2 = asyncio.run(
+            _run_tau_agent_async(
+                "Initial prompt.",
+                cfg_t2,
+                tools=[bm_read, plan_tool],
+                provider_override=fake_t2,
+            )
+        )
+        self.assertEqual(res_t2, "Finished despite context pressure.")
+
+        # Verify COMPACTION_SUMMARY_PREFIX appeared and read gate fired on cd!
+        def _msg_text(msg) -> str:
+            if hasattr(msg, "text") and isinstance(msg.text, str):
+                return msg.text
+            content = getattr(msg, "content", None)
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list):
+                return "\n".join(getattr(part, "text", "") for part in content)
+            return ""
+
+        all_texts = [_msg_text(m) for call in fake_t2.calls for m in call[2]]
+        self.assertTrue(any(t.startswith(COMPACTION_SUMMARY_PREFIX) for t in all_texts))
+        self.assertTrue(any("CONTEXT_LIMIT_APPROACHING" in t for t in all_texts))
 
 
 class TestCallLlmApi(unittest.TestCase):
@@ -570,8 +780,6 @@ class TestCallLlmApi(unittest.TestCase):
         self.assertEqual(first, "One.")
         self.assertEqual(second, "Two.")
         self.assertEqual(len(fake.calls), 2)
-        cache_dir = self.root / "cache"
-        self.assertFalse(cache_dir.exists() or list(cache_dir.glob("*.json")))
 
     def test_tools_bypass_cache(self):
         from tau_agent import AgentTool, AgentToolResult
@@ -587,11 +795,7 @@ class TestCallLlmApi(unittest.TestCase):
             execute_fn=ok_tool,
         )
         fake = FakeProvider(
-            [
-                _tool_call_stream("noop", {}),
-                _text_stream("Answer."),
-            ]
-            * 2
+            [_tool_call_stream("noop", {}), _text_stream("Answer.")] * 2
         )
         config = self._config()
         with patch("src.llm.api.build_model_provider", return_value=(fake, "qwen4:Q8")):
@@ -599,7 +803,6 @@ class TestCallLlmApi(unittest.TestCase):
             second = call_llm_api("Write.", config, tools=[tool], cache_prefix="ch1")
         self.assertEqual(first, "Answer.")
         self.assertEqual(second, "Answer.")
-        # Two full agentic runs => 4 provider calls; no cache files written.
         self.assertEqual(len(fake.calls), 4)
         self.assertFalse(any((self.root / "cache").glob("*.json")))
 
@@ -607,7 +810,10 @@ class TestCallLlmApi(unittest.TestCase):
         fake = FakeProvider([_error_stream(), _text_stream("Recovered text.")])
         config = self._config(default_max_retries=3, default_retry_delay_seconds=7)
         with (
-            patch("src.llm.api.build_model_provider", return_value=(fake, "qwen4:Q8")),
+            patch(
+                "src.llm.api.build_model_provider",
+                return_value=(fake, "qwen4:Q8"),
+            ),
             patch("src.llm.api.time.sleep") as mock_sleep,
         ):
             result = call_llm_api("Write.", config)
@@ -618,7 +824,10 @@ class TestCallLlmApi(unittest.TestCase):
         fake = FakeProvider([_error_stream(), _error_stream(), _error_stream()])
         config = self._config(default_max_retries=3)
         with (
-            patch("src.llm.api.build_model_provider", return_value=(fake, "qwen4:Q8")),
+            patch(
+                "src.llm.api.build_model_provider",
+                return_value=(fake, "qwen4:Q8"),
+            ),
             patch("src.llm.api.time.sleep"),
         ):
             result = call_llm_api("Write.", config)
@@ -628,14 +837,17 @@ class TestCallLlmApi(unittest.TestCase):
         fake = FakeProvider([_error_stream()])
         config = self._config(default_max_retries=1, terminate_on_api_failure=True)
         with (
-            patch("src.llm.api.build_model_provider", return_value=(fake, "qwen4:Q8")),
+            patch(
+                "src.llm.api.build_model_provider",
+                return_value=(fake, "qwen4:Q8"),
+            ),
             patch("src.llm.api.time.sleep"),
             contextlib.redirect_stderr(io.StringIO()),
         ):
             with self.assertRaises(SystemExit):
                 call_llm_api("Write.", config)
 
-    def test_default_max_turns_applied_for_tools(self):
+    def test_max_turns_zero_maps_to_unlimited_none(self):
         from tau_agent import AgentTool, AgentToolResult
 
         async def ok_tool(tool_call_id, arguments, signal=None, on_update=None):
@@ -649,8 +861,6 @@ class TestCallLlmApi(unittest.TestCase):
             execute_fn=ok_tool,
         )
         fake = FakeProvider([_tool_call_stream("noop", {}), _text_stream("Done.")])
-        config = self._config(max_turns=5)
-
         captured: dict = {}
 
         def spy_harness(harness_config, **kwargs):
@@ -658,12 +868,15 @@ class TestCallLlmApi(unittest.TestCase):
             return AgentHarness(harness_config, **kwargs)
 
         with (
-            patch("src.llm.api.build_model_provider", return_value=(fake, "qwen4:Q8")),
+            patch(
+                "src.llm.api.build_model_provider",
+                return_value=(fake, "qwen4:Q8"),
+            ),
             patch("src.llm.api.AgentHarness", side_effect=spy_harness),
         ):
-            result = call_llm_api("Write.", config, tools=[tool])
-        self.assertEqual(result, "Done.")
-        self.assertEqual(captured["max_turns"], 5)
+            res = call_llm_api("Write.", self._config(max_turns=0), tools=[tool])
+        self.assertEqual(res, "Done.")
+        self.assertIsNone(captured["max_turns"])
 
 
 if __name__ == "__main__":

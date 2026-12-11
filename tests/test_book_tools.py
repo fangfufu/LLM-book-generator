@@ -1,0 +1,351 @@
+"""Offline unit tests for bespoke flat-schema Tau action tools."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import pathlib
+import tempfile
+import unittest
+
+from src.llm.book_tools import (
+    create_architect_tools,
+    create_critic_tools,
+    create_editorial_tools,
+    create_publishing_tools,
+)
+from src.memory.backend import FakeMemoryBackend
+from src.memory.book_memory import BookMemoryStore
+from src.models import BookBlueprint, CompletedChapter, SectionContent
+
+
+def _has_forbidden_schema_keys(node: object) -> bool:
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k in ("anyOf", "oneOf", "$defs", "$ref"):
+                return True
+            if _has_forbidden_schema_keys(v):
+                return True
+    elif isinstance(node, list):
+        return any(_has_forbidden_schema_keys(item) for item in node)
+    return False
+
+
+class TestBookTools(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.vault_dir = pathlib.Path(self._tmp.name) / "vault"
+        self.backend = FakeMemoryBackend(self.vault_dir, book_slug="test_book_12345678")
+        self.backend.start()
+        self.config = {
+            "generation_params": {
+                "main_topic": "Test Topic",
+                "book_title": "Config Title Override",
+                "book_subtitle": "Config Subtitle Override",
+                "writing_tone": "",
+                "setting": "",
+                "target_chapters": 5,
+                "target_words_per_chapter": 1500,
+                "front_matter": {
+                    "table_of_contents": True,
+                    "dedication": "auto",
+                    "foreword": False,
+                    "preface": "auto",
+                    "acknowledgements": "auto",
+                },
+                "back_matter": {
+                    "appendix": "auto",
+                    "glossary": True,
+                    "bibliography": "auto",
+                    "about_the_author": False,
+                },
+            }
+        }
+        self.store = BookMemoryStore(
+            self.backend,
+            book_slug="test_book_12345678",
+            book_title="Initial Title",
+            config=self.config,
+        )
+
+    def tearDown(self):
+        self.backend.close()
+        self._tmp.cleanup()
+
+    def _run(self, tool, args: dict) -> str:
+        res = asyncio.run(tool.execute("call_1", args))
+        return res.content[0].text
+
+    def test_all_tool_schemas_are_flat_primitives(self):
+        arch_tools, _ = create_architect_tools(self.store, self.config)
+        ed_tools, _ = create_editorial_tools(
+            self.store, self.config, completed_chapters=[], next_chapter_num=1
+        )
+        crit_tools, _ = create_critic_tools(self.store, chapter_num=1, round_num=1)
+        pub_tools, _ = create_publishing_tools(
+            self.store,
+            self.config,
+            chapter_nums=[1, 2],
+            matter_overrides=self.config["generation_params"],
+        )
+        for tool in [*arch_tools, *ed_tools, *crit_tools, *pub_tools]:
+            self.assertFalse(
+                _has_forbidden_schema_keys(dict(tool.parameters)),
+                f"Forbidden JSON schema keyword in {tool.name}: "
+                f"{json.dumps(dict(tool.parameters))}",
+            )
+
+    def test_architect_tools_taxonomy_and_blueprint_overrides(self):
+        tools, state = create_architect_tools(self.store, self.config)
+        by_name = {t.name: t for t in tools}
+
+        out_tax = self._run(
+            by_name["define_taxonomy"],
+            {
+                "categories": [
+                    {
+                        "folder": "concepts",
+                        "note_type": "concept",
+                        "description": "Core mathematical concepts.",
+                        "example_tags": ["axiom", "definition"],
+                    },
+                    {
+                        "folder": "theorems",
+                        "note_type": "theorem",
+                        "description": "Proven results.",
+                    },
+                ]
+            },
+        )
+        self.assertIn("concepts/", out_tax)
+        self.assertTrue(state["taxonomy_defined"])
+
+        out_bp = self._run(
+            by_name["save_book_blueprint"],
+            {
+                "book_title": "Agent Suggested Title",
+                "writing_tone": "Rigorous and lucid",
+                "book_form": "textbook",
+                "blueprint": "Build foundations from axioms to applications.",
+                "initial_direction": "Start with basic definitions.",
+                "pacing_milestones": ["Foundations", "Core Theorems"],
+                "estimated_chapter_range": "5-8 chapters",
+                "director_secrets": "Chapter 4 reveals a counterexample.",
+                "universe_relation": "standalone",
+            },
+        )
+        self.assertIn("Config Title Override", out_bp)
+        bp = self.store.load_book_blueprint()
+        self.assertIsNotNone(bp)
+        self.assertEqual(bp.book_title, "Config Title Override")
+        self.assertEqual(bp.book_form, "textbook")
+        self.assertEqual(bp.director_secrets, "Chapter 4 reveals a counterexample.")
+        self.assertTrue(self.store.has_initialised_book())
+
+    def test_editorial_tools_validation_and_early_finish_guardrail(self):
+        self.store.save_book_blueprint(
+            BookBlueprint(
+                book_title="Test",
+                writing_tone="Clear",
+                book_form="textbook",
+                blueprint="BP",
+                initial_direction="Dir",
+            )
+        )
+        tools_0, state_0 = create_editorial_tools(
+            self.store, self.config, completed_chapters=[], next_chapter_num=1
+        )
+        by_name_0 = {t.name: t for t in tools_0}
+
+        # Cannot finish at 0 chapters.
+        err_0 = self._run(
+            by_name_0["finish_book"],
+            {"closing_rationale": "Done", "confirm_early_finish": True},
+        )
+        self.assertIn("Cannot finish_book with 0", err_0)
+        self.assertIsNone(state_0["decision"])
+
+        # Sectioned without sections fails cleanly.
+        err_sec = self._run(
+            by_name_0["plan_next_chapter"],
+            {
+                "title": "Chapter 1: Foundations",
+                "objective": "Introduce sets.",
+                "structure_mode": "sectioned",
+                "sections": [],
+            },
+        )
+        self.assertIn("requires a non-empty 'sections'", err_sec)
+
+        # Valid sectioned plan strips 'Chapter 1:' prefix & accepts strings.
+        ok_plan = self._run(
+            by_name_0["plan_next_chapter"],
+            {
+                "title": "Chapter 1: Foundations",
+                "objective": "Introduce sets.",
+                "structure_mode": "sectioned",
+                "sections": ["Axioms: Basic rules", "Examples: Simple sets"],
+                "scope_boundaries": "Do not mention Galois theory yet.",
+                "editorial_notes_update": "Started Chapter 1.",
+            },
+        )
+        self.assertIn("'Foundations'", ok_plan)
+        plan = state_0["chapter_plan"]
+        self.assertEqual(plan.title, "Foundations")
+        self.assertEqual(len(plan.sections), 2)
+        self.assertEqual(plan.sections[0].title, "Axioms")
+        self.assertIn("Started Chapter 1.", self.store.load_editorial_notes())
+
+        # Early finish nudge below 60% (1 of 5 = 20% < 60%).
+        ch1 = CompletedChapter(
+            chapter_num=1,
+            title="Foundations",
+            sections=(SectionContent(title="", content="Text"),),
+            summary="Done.",
+        )
+        tools_1, state_1 = create_editorial_tools(
+            self.store,
+            self.config,
+            completed_chapters=[ch1],
+            next_chapter_num=2,
+        )
+        by_name_1 = {t.name: t for t in tools_1}
+        warn = self._run(by_name_1["finish_book"], {"closing_rationale": "Short book"})
+        self.assertIn("EARLY_FINISH_WARNING", warn)
+        self.assertIsNone(state_1["decision"])
+
+        confirm = self._run(
+            by_name_1["finish_book"],
+            {
+                "closing_rationale": "Intentionally concise",
+                "confirm_early_finish": True,
+            },
+        )
+        self.assertIn("Marked manuscript complete", confirm)
+        self.assertEqual(state_1["decision"], "finish")
+        self.assertTrue(self.store.is_manuscript_complete())
+
+    def test_critic_anti_nitpick_and_latex_error_gating(self):
+        tools, state = create_critic_tools(self.store, chapter_num=1, round_num=1)
+        by_name = {t.name: t for t in tools}
+        out = self._run(
+            by_name["submit_critique"],
+            {
+                "verdict": "revise",
+                "overall_assessment": "Good overall, minor phrasing tweaks.",
+                "affected_sections": ["Intro"],
+                "issues": [
+                    {
+                        "severity": "minor",
+                        "category": "prose",
+                        "description": "Could tighten sentence 2.",
+                    }
+                ],
+            },
+        )
+        self.assertIn("minor-only issues auto-approved", out)
+        crit = state["critique"]
+        self.assertEqual(crit.verdict, "approve")
+        self.assertTrue(crit.auto_approved_minor_only)
+
+        # Injected LaTeX errors prevent auto-approval.
+        tools_tex, state_tex = create_critic_tools(
+            self.store,
+            chapter_num=2,
+            round_num=1,
+            latex_errors=["LaTeX render error for '\\frac{1}{'"],
+        )
+        out_tex = self._run(
+            tools_tex[0],
+            {
+                "verdict": "approve",
+                "overall_assessment": "Looks fine.",
+                "issues": [],
+            },
+        )
+        self.assertIn("verdict='revise'", out_tex)
+        self.assertEqual(state_tex["critique"].verdict, "revise")
+
+    def test_publishing_tools_contiguous_parts_and_tristate_overrides(self):
+        tools, state = create_publishing_tools(
+            self.store,
+            self.config,
+            chapter_nums=[1, 2, 3, 4],
+            matter_overrides=self.config["generation_params"],
+        )
+        by_name = {t.name: t for t in tools}
+
+        # Gap in parts rejected.
+        gap_err = self._run(
+            by_name["set_book_structure"],
+            {
+                "use_parts": True,
+                "parts": [
+                    {"title": "Part I", "start_chapter": 1, "end_chapter": 2},
+                    {"title": "Part II", "start_chapter": 4, "end_chapter": 4},
+                ],
+            },
+        )
+        self.assertIn("Error:", gap_err)
+        self.assertIsNone(state["structure"])
+
+        # Contiguous parts + title override accepted.
+        ok_struct = self._run(
+            by_name["set_book_structure"],
+            {
+                "use_parts": True,
+                "parts": [
+                    {
+                        "title": "Foundations",
+                        "subtitle": "Early Ideas",
+                        "epigraph": "Start simple.",
+                        "start_chapter": 1,
+                        "end_chapter": 2,
+                    },
+                    {
+                        "title": "Synthesis",
+                        "start_chapter": 3,
+                        "end_chapter": 4,
+                    },
+                ],
+                "chapter_title_overrides": [
+                    {"chapter_num": 1, "title": "Chapter 1: Polished Intro"}
+                ],
+            },
+        )
+        self.assertIn("parts=2", ok_struct)
+        struct = state["structure"]
+        self.assertEqual(struct.get_chapter_title(1, "Old"), "Polished Intro")
+
+        # Config overrides (foreword=False, glossary=True, about=False, subtitle)
+        # take precedence over agent booleans, while 'auto' honours agent.
+        self._run(
+            by_name["set_publishing_plan"],
+            {
+                "book_subtitle": "Agent Subtitle",
+                "copyright_mode": "hybrid",
+                "include_table_of_contents": False,
+                "include_dedication": False,
+                "include_foreword": True,
+                "include_preface": True,
+                "include_acknowledgements": False,
+                "include_appendix": True,
+                "include_glossary": False,
+                "include_bibliography": True,
+                "include_about_the_author": True,
+                "appendix_subsections": ["Notation", "Proofs"],
+            },
+        )
+        pub = state["publishing_plan"]
+        self.assertEqual(pub.book_subtitle, "Config Subtitle Override")
+        self.assertIs(pub.include_table_of_contents, True)
+        self.assertIs(pub.include_foreword, False)
+        self.assertIs(pub.include_glossary, True)
+        self.assertIs(pub.include_about_the_author, False)
+        self.assertIs(pub.include_dedication, False)
+        self.assertIs(pub.include_bibliography, True)
+        self.assertEqual(pub.appendix_subsections, ("Notation", "Proofs"))
+
+
+if __name__ == "__main__":
+    unittest.main()

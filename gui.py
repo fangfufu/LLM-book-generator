@@ -1,6 +1,11 @@
+"""PySide6 desktop configuration and runner GUI for LLM Book Generator."""
+
+from __future__ import annotations
+
 import logging
 import sys
 import threading
+from typing import Any
 
 import yaml
 from PySide6.QtCore import QEvent, QObject, Signal, Slot
@@ -17,6 +22,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTabWidget,
     QTextEdit,
@@ -24,7 +30,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.config import get_config_path, load_config
+from src.config import (
+    get_config_path,
+    load_config,
+    normalise_matter_toggle,
+)
+from src.constants import BACK_MATTER_KEYS, FRONT_MATTER_KEYS
 from src.llm import (
     LOCAL_COMPAT_PROVIDERS,
     THINKING_FORMAT_CHOICES,
@@ -34,34 +45,58 @@ from src.llm import (
 )
 from src.orchestrator import run_generation_process
 
+_DONE_EVENT_TYPE = QEvent.Type(QEvent.Type.User + 1)
+_MATTER_CHOICES = ["auto", "include", "exclude"]
 
-# Custom logging handler to emit signals
+
 class QTextEditHandler(QObject, logging.Handler):
+    """Bridges Python logging records into a Qt text widget via signals."""
+
     new_log_record = Signal(str)
 
-    def __init__(self):
-        # The original code called QObject.__init__ twice, causing a RuntimeError.
-        # The first call is implicit via super(), and the second was likely a typo.
+    def __init__(self) -> None:
         super().__init__()
         logging.Handler.__init__(self)
         self.setFormatter(
             logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
         )
 
-    def emit(self, record):
+    def emit(self, record: logging.LogRecord) -> None:
         msg = self.format(record)
         self.new_log_record.emit(msg)
 
 
+def _toggle_to_combo_text(val: Any) -> str:
+    norm = normalise_matter_toggle(val)
+    if norm is True:
+        return "include"
+    if norm is False:
+        return "exclude"
+    return "auto"
+
+
+def _combo_text_to_config_val(text: str) -> str | bool:
+    if text == "include":
+        return True
+    if text == "exclude":
+        return False
+    return "auto"
+
+
 class MainWindow(QMainWindow):
-    def __init__(self):
+    """Main configuration, run control, and live log window."""
+
+    topic_updated = Signal(str)
+
+    def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Book Generator Configuration")
-        self.setGeometry(100, 100, 800, 700)
+        self.setWindowTitle("LLM Book Generator Configuration")
+        self.setGeometry(100, 100, 860, 760)
 
         self.config_path = get_config_path()
         self.config = load_config()
-        self.widgets = {}
+        self.widgets: dict[str, Any] = {}
+        self.stop_event: threading.Event | None = None
 
         self.central_widget = QWidget()
         self.setCentralWidget(self.central_widget)
@@ -78,235 +113,218 @@ class MainWindow(QMainWindow):
         self._create_log_area()
         self._create_buttons()
 
+        self.topic_updated.connect(self._on_topic_updated)
         self.load_config_to_gui()
 
-    def _create_generation_tab(self):
+    def _create_generation_tab(self) -> None:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
         tab = QWidget()
         layout = QFormLayout(tab)
-        self.tabs.addTab(tab, "Generation")
+        scroll.setWidget(tab)
+        self.tabs.addTab(scroll, "Generation")
 
-        self.widgets["generation_params"] = {}
+        gen_w: dict[str, Any] = {}
+        self.widgets["generation_params"] = gen_w
 
-        # main_topic
-        self.widgets["generation_params"]["main_topic"] = QTextEdit()
-        layout.addRow("Main Topic:", self.widgets["generation_params"]["main_topic"])
+        gen_w["main_topic"] = QTextEdit()
+        gen_w["main_topic"].setMaximumHeight(65)
+        layout.addRow("Main Topic:", gen_w["main_topic"])
 
-        # author_name, author_gender
-        author_layout = QHBoxLayout()
-        self.widgets["generation_params"]["author_name"] = QLineEdit()
-        self.widgets["generation_params"]["author_gender"] = QComboBox()
-        self.widgets["generation_params"]["author_gender"].addItems(
-            ["", "male", "female", "other"]
+        gen_w["book_instructions"] = QTextEdit()
+        gen_w["book_instructions"].setMaximumHeight(75)
+        gen_w["book_instructions"].setPlaceholderText(
+            "Optional guidance (genre, form, language, constraints)"
         )
-        author_layout.addWidget(self.widgets["generation_params"]["author_name"])
+        layout.addRow("Book Instructions:", gen_w["book_instructions"])
+
+        author_layout = QHBoxLayout()
+        gen_w["author_name"] = QLineEdit()
+        gen_w["author_gender"] = QComboBox()
+        gen_w["author_gender"].addItems(["", "male", "female", "other"])
+        author_layout.addWidget(gen_w["author_name"])
         author_layout.addWidget(QLabel("Gender:"))
-        author_layout.addWidget(self.widgets["generation_params"]["author_gender"])
+        author_layout.addWidget(gen_w["author_gender"])
         layout.addRow("Author:", author_layout)
 
-        # is_fiction, fiction_chapter_count
-        fiction_layout = QHBoxLayout()
-        self.widgets["generation_params"]["is_fiction"] = QCheckBox("Is Fiction")
-        self.widgets["generation_params"]["fiction_chapter_count"] = QSpinBox()
-        self.widgets["generation_params"]["fiction_chapter_count"].setRange(1, 200)
-        fiction_layout.addWidget(self.widgets["generation_params"]["is_fiction"])
-        fiction_layout.addWidget(QLabel("Chapters:"))
-        fiction_layout.addWidget(
-            self.widgets["generation_params"]["fiction_chapter_count"]
-        )
-        layout.addRow(fiction_layout)
+        gen_w["book_title"] = QLineEdit()
+        layout.addRow("Book Title:", gen_w["book_title"])
 
-        # Other fields
-        self.widgets["generation_params"]["book_title"] = QLineEdit()
-        layout.addRow("Book Title:", self.widgets["generation_params"]["book_title"])
-        self.widgets["generation_params"]["book_subtitle"] = QLineEdit()
-        layout.addRow(
-            "Book Subtitle:", self.widgets["generation_params"]["book_subtitle"]
-        )
-        self.widgets["generation_params"]["setting"] = QTextEdit()
-        layout.addRow("Setting:", self.widgets["generation_params"]["setting"])
-        self.widgets["generation_params"]["writing_tone"] = QLineEdit()
-        layout.addRow(
-            "Writing Tone:", self.widgets["generation_params"]["writing_tone"]
-        )
-        self.widgets["generation_params"]["random_topic_seed"] = QLineEdit()
-        layout.addRow(
-            "Random Topic Seed:", self.widgets["generation_params"]["random_topic_seed"]
-        )
-        self.widgets["generation_params"]["length_modifier"] = QLineEdit()
-        layout.addRow(
-            "Length Modifier:", self.widgets["generation_params"]["length_modifier"]
-        )
+        gen_w["book_subtitle"] = QLineEdit()
+        layout.addRow("Book Subtitle:", gen_w["book_subtitle"])
 
-        # Booleans
-        self.widgets["generation_params"]["generate_character_list"] = QCheckBox(
-            "Generate Character List"
-        )
-        layout.addRow(self.widgets["generation_params"]["generate_character_list"])
-        self.widgets["generation_params"]["generate_foreword"] = QCheckBox(
-            "Generate Foreword"
-        )
-        layout.addRow(self.widgets["generation_params"]["generate_foreword"])
-        self.widgets["generation_params"]["generate_acknowledgements"] = QCheckBox(
-            "Generate Acknowledgements"
-        )
-        layout.addRow(self.widgets["generation_params"]["generate_acknowledgements"])
-        self.widgets["generation_params"]["generate_appendix"] = QCheckBox(
-            "Generate Appendix"
-        )
-        layout.addRow(self.widgets["generation_params"]["generate_appendix"])
-        self.widgets["generation_params"]["include_about_author_in_main_book"] = (
-            QCheckBox("Include 'About Author' in book")
-        )
-        layout.addRow(
-            self.widgets["generation_params"]["include_about_author_in_main_book"]
-        )
+        gen_w["setting"] = QTextEdit()
+        gen_w["setting"].setMaximumHeight(55)
+        layout.addRow("Setting / Scope:", gen_w["setting"])
 
-    def _create_api_tab(self):
+        gen_w["writing_tone"] = QLineEdit()
+        layout.addRow("Writing Tone:", gen_w["writing_tone"])
+
+        gen_w["random_topic_seed"] = QLineEdit()
+        layout.addRow("Random Topic Seed:", gen_w["random_topic_seed"])
+
+        pacing_row = QHBoxLayout()
+        gen_w["target_chapters"] = QSpinBox()
+        gen_w["target_chapters"].setRange(0, 200)
+        gen_w["target_chapters"].setSpecialValueText("0 (Auto)")
+        gen_w["max_chapters"] = QSpinBox()
+        gen_w["max_chapters"].setRange(1, 200)
+        pacing_row.addWidget(QLabel("Target:"))
+        pacing_row.addWidget(gen_w["target_chapters"])
+        pacing_row.addWidget(QLabel("Max Ceiling:"))
+        pacing_row.addWidget(gen_w["max_chapters"])
+        layout.addRow("Chapters:", pacing_row)
+
+        quality_row = QHBoxLayout()
+        gen_w["target_words_per_chapter"] = QSpinBox()
+        gen_w["target_words_per_chapter"].setRange(0, 20_000)
+        gen_w["target_words_per_chapter"].setSingleStep(250)
+        gen_w["max_revision_rounds"] = QSpinBox()
+        gen_w["max_revision_rounds"].setRange(0, 10)
+        quality_row.addWidget(QLabel("Words / Chapter:"))
+        quality_row.addWidget(gen_w["target_words_per_chapter"])
+        quality_row.addWidget(QLabel("Max Revision Rounds:"))
+        quality_row.addWidget(gen_w["max_revision_rounds"])
+        layout.addRow("Length & Critique:", quality_row)
+
+        fm_group = QGroupBox("Front Matter (auto / include / exclude)")
+        fm_layout = QFormLayout(fm_group)
+        gen_w["front_matter"] = {}
+        for key in FRONT_MATTER_KEYS:
+            combo = QComboBox()
+            combo.addItems(_MATTER_CHOICES)
+            gen_w["front_matter"][key] = combo
+            fm_layout.addRow(key.replace("_", " ").title() + ":", combo)
+        layout.addRow(fm_group)
+
+        bm_group = QGroupBox("Back Matter (auto / include / exclude)")
+        bm_layout = QFormLayout(bm_group)
+        gen_w["back_matter"] = {}
+        for key in BACK_MATTER_KEYS:
+            combo = QComboBox()
+            combo.addItems(_MATTER_CHOICES)
+            gen_w["back_matter"][key] = combo
+            bm_layout.addRow(key.replace("_", " ").title() + ":", combo)
+        layout.addRow(bm_group)
+
+    def _create_api_tab(self) -> None:
         tab = QWidget()
         layout = QVBoxLayout(tab)
         self.tabs.addTab(tab, "API")
 
-        self.widgets["api_settings"] = {}
+        api_w: dict[str, Any] = {}
+        self.widgets["api_settings"] = api_w
 
-        # Tau backend settings
         tau_group = QGroupBox("Tau Backend Settings")
         tau_layout = QFormLayout(tau_group)
-        self.widgets["api_settings"]["provider"] = QComboBox()
-        self.widgets["api_settings"]["provider"].addItems(
-            get_available_provider_names()
-        )
-        tau_layout.addRow("Provider:", self.widgets["api_settings"]["provider"])
-        self.widgets["api_settings"]["model"] = QLineEdit()
-        tau_layout.addRow("Model:", self.widgets["api_settings"]["model"])
-        self.widgets["api_settings"]["base_url"] = QLineEdit()
-        tau_layout.addRow(
-            "Base URL (local providers):", self.widgets["api_settings"]["base_url"]
-        )
-        self.widgets["api_settings"]["thinking_level"] = QComboBox()
-        self.widgets["api_settings"]["thinking_level"].addItems(
-            [choice for choice in THINKING_LEVEL_CHOICES if choice]
-        )
-        tau_layout.addRow(
-            "Thinking Level:", self.widgets["api_settings"]["thinking_level"]
-        )
-        self.widgets["api_settings"]["thinking_format"] = QComboBox()
-        self.widgets["api_settings"]["thinking_format"].addItems(
-            [choice for choice in THINKING_FORMAT_CHOICES if choice]
-        )
-        tau_layout.addRow(
-            "Thinking Format:", self.widgets["api_settings"]["thinking_format"]
-        )
-        self.widgets["api_settings"]["max_tokens"] = QSpinBox()
-        self.widgets["api_settings"]["max_tokens"].setMaximum(10_000_000)
-        tau_layout.addRow(
-            "Max Tokens (0 = provider default):",
-            self.widgets["api_settings"]["max_tokens"],
-        )
-        self.widgets["api_settings"]["max_turns"] = QSpinBox()
-        self.widgets["api_settings"]["max_turns"].setRange(1, 50)
-        tau_layout.addRow("Max Turns:", self.widgets["api_settings"]["max_turns"])
-        self.widgets["api_settings"]["enable_memory_tools"] = QCheckBox(
-            "Enable Basic Memory tools for fiction chapters"
-        )
-        tau_layout.addRow(self.widgets["api_settings"]["enable_memory_tools"])
-        self.widgets["api_settings"]["memory_semantic_search"] = QCheckBox(
+        api_w["provider"] = QComboBox()
+        api_w["provider"].addItems(get_available_provider_names())
+        tau_layout.addRow("Provider:", api_w["provider"])
+
+        api_w["model"] = QLineEdit()
+        tau_layout.addRow("Model:", api_w["model"])
+
+        api_w["base_url"] = QLineEdit()
+        tau_layout.addRow("Base URL (local providers):", api_w["base_url"])
+
+        api_w["thinking_level"] = QComboBox()
+        api_w["thinking_level"].addItems([c for c in THINKING_LEVEL_CHOICES if c])
+        tau_layout.addRow("Thinking Level:", api_w["thinking_level"])
+
+        api_w["thinking_format"] = QComboBox()
+        api_w["thinking_format"].addItems([c for c in THINKING_FORMAT_CHOICES if c])
+        tau_layout.addRow("Thinking Format:", api_w["thinking_format"])
+
+        api_w["max_tokens"] = QSpinBox()
+        api_w["max_tokens"].setMaximum(10_000_000)
+        tau_layout.addRow("Max Tokens (0 = provider default):", api_w["max_tokens"])
+
+        api_w["max_turns"] = QSpinBox()
+        api_w["max_turns"].setRange(0, 100)
+        api_w["max_turns"].setSpecialValueText("0 (Unlimited)")
+        tau_layout.addRow("Max Turns:", api_w["max_turns"])
+
+        api_w["context_window"] = QSpinBox()
+        api_w["context_window"].setRange(0, 2_000_000)
+        api_w["context_window"].setSpecialValueText("0 (Auto-detect)")
+        tau_layout.addRow("Context Window (tokens):", api_w["context_window"])
+
+        api_w["memory_semantic_search"] = QCheckBox(
             "Enable Basic Memory semantic search (hybrid FTS + embeddings)"
         )
-        tau_layout.addRow(self.widgets["api_settings"]["memory_semantic_search"])
-        self.widgets["api_settings"]["memory_consolidation_interval"] = QSpinBox()
-        self.widgets["api_settings"]["memory_consolidation_interval"].setRange(0, 100)
+        tau_layout.addRow(api_w["memory_semantic_search"])
+
+        api_w["memory_consolidation_interval"] = QSpinBox()
+        api_w["memory_consolidation_interval"].setRange(0, 100)
         tau_layout.addRow(
             "Consolidation Interval (chapters, 0 = off):",
-            self.widgets["api_settings"]["memory_consolidation_interval"],
+            api_w["memory_consolidation_interval"],
         )
-        self.widgets["api_settings"]["timeout_seconds"] = QSpinBox()
-        self.widgets["api_settings"]["timeout_seconds"].setRange(5, 3600)
-        tau_layout.addRow(
-            "Timeout (s):", self.widgets["api_settings"]["timeout_seconds"]
-        )
+
+        api_w["timeout_seconds"] = QSpinBox()
+        api_w["timeout_seconds"].setRange(5, 3600)
+        tau_layout.addRow("Timeout (s):", api_w["timeout_seconds"])
         layout.addWidget(tau_group)
 
-        # Project credentials (tau_credentials.json)
-        credentials_group = QGroupBox("Project Credentials (tau_credentials.json)")
-        credentials_layout = QFormLayout(credentials_group)
-        self.widgets["api_settings"]["credentials_file"] = QLineEdit()
-        credentials_layout.addRow(
-            "Credentials File:", self.widgets["api_settings"]["credentials_file"]
-        )
+        cred_group = QGroupBox("Project Credentials (tau_credentials.json)")
+        cred_layout = QFormLayout(cred_group)
+        api_w["credentials_file"] = QLineEdit()
+        cred_layout.addRow("Credentials File:", api_w["credentials_file"])
         self.credential_status_label = QLabel("No credential stored.")
         self.credential_status_label.setWordWrap(True)
-        credentials_layout.addRow("Status:", self.credential_status_label)
-        key_input_layout = QHBoxLayout()
-        self.widgets["api_settings"]["api_key_input"] = QLineEdit()
-        self.widgets["api_settings"]["api_key_input"].setEchoMode(
-            QLineEdit.EchoMode.Password
-        )
-        self.widgets["api_settings"]["api_key_input"].setPlaceholderText(
-            "API key for the selected provider"
-        )
-        save_key_button = QPushButton("Save Key")
-        save_key_button.clicked.connect(self._save_provider_api_key)
-        delete_key_button = QPushButton("Delete Key")
-        delete_key_button.clicked.connect(self._delete_provider_api_key)
-        key_input_layout.addWidget(self.widgets["api_settings"]["api_key_input"])
-        key_input_layout.addWidget(save_key_button)
-        key_input_layout.addWidget(delete_key_button)
-        credentials_layout.addRow("API Key:", key_input_layout)
-        layout.addWidget(credentials_group)
+        cred_layout.addRow("Status:", self.credential_status_label)
 
-        # Common API settings
-        common_group = QGroupBox("Common API Settings")
+        key_row = QHBoxLayout()
+        api_w["api_key_input"] = QLineEdit()
+        api_w["api_key_input"].setEchoMode(QLineEdit.EchoMode.Password)
+        api_w["api_key_input"].setPlaceholderText("API key for the selected provider")
+        save_key_btn = QPushButton("Save Key")
+        save_key_btn.clicked.connect(self._save_provider_api_key)
+        del_key_btn = QPushButton("Delete Key")
+        del_key_btn.clicked.connect(self._delete_provider_api_key)
+        key_row.addWidget(api_w["api_key_input"])
+        key_row.addWidget(save_key_btn)
+        key_row.addWidget(del_key_btn)
+        cred_layout.addRow("API Key:", key_row)
+        layout.addWidget(cred_group)
+
+        common_group = QGroupBox("Common API & Memory Settings")
         common_layout = QFormLayout(common_group)
-        self.widgets["api_settings"]["base_cache_dir"] = QLineEdit()
-        common_layout.addRow(
-            "Cache Directory:", self.widgets["api_settings"]["base_cache_dir"]
-        )
-        self.widgets["api_settings"]["base_memory_dir"] = QLineEdit()
-        common_layout.addRow(
-            "Base Memory Directory:",
-            self.widgets["api_settings"]["base_memory_dir"],
-        )
-        memory_dir_layout = QHBoxLayout()
-        self.widgets["api_settings"]["memory_dir"] = QLineEdit()
-        self.widgets["api_settings"]["memory_dir"].setPlaceholderText(
+        api_w["base_cache_dir"] = QLineEdit()
+        common_layout.addRow("Cache Directory:", api_w["base_cache_dir"])
+        api_w["base_memory_dir"] = QLineEdit()
+        common_layout.addRow("Base Memory Directory:", api_w["base_memory_dir"])
+
+        mem_row = QHBoxLayout()
+        api_w["memory_dir"] = QLineEdit()
+        api_w["memory_dir"].setPlaceholderText(
             "Leave blank for automatic per-book directory"
         )
-        browse_memory_btn = QPushButton("Browse...")
-        browse_memory_btn.clicked.connect(self._browse_memory_dir)
-        memory_dir_layout.addWidget(self.widgets["api_settings"]["memory_dir"])
-        memory_dir_layout.addWidget(browse_memory_btn)
-        common_layout.addRow(
-            "Memory Backing Directory (shared universe):",
-            memory_dir_layout,
-        )
-        self.widgets["api_settings"]["basic_memory_command"] = QLineEdit()
-        self.widgets["api_settings"]["basic_memory_command"].setPlaceholderText(
+        browse_btn = QPushButton("Browse...")
+        browse_btn.clicked.connect(self._browse_memory_dir)
+        mem_row.addWidget(api_w["memory_dir"])
+        mem_row.addWidget(browse_btn)
+        common_layout.addRow("Memory Backing Directory (shared universe):", mem_row)
+
+        api_w["basic_memory_command"] = QLineEdit()
+        api_w["basic_memory_command"].setPlaceholderText(
             "Auto-detect bm / basic-memory / uvx basic-memory"
         )
+        common_layout.addRow("Basic Memory Command:", api_w["basic_memory_command"])
+        api_w["default_max_retries"] = QSpinBox()
+        common_layout.addRow("Default Max Retries:", api_w["default_max_retries"])
+        api_w["default_retry_delay_seconds"] = QSpinBox()
         common_layout.addRow(
-            "Basic Memory Command:",
-            self.widgets["api_settings"]["basic_memory_command"],
-        )
-        self.widgets["api_settings"]["default_max_retries"] = QSpinBox()
-        common_layout.addRow(
-            "Default Max Retries:", self.widgets["api_settings"]["default_max_retries"]
-        )
-        self.widgets["api_settings"]["default_retry_delay_seconds"] = QSpinBox()
-        common_layout.addRow(
-            "Default Retry Delay (s):",
-            self.widgets["api_settings"]["default_retry_delay_seconds"],
+            "Default Retry Delay (s):", api_w["default_retry_delay_seconds"]
         )
         layout.addWidget(common_group)
 
-        self.widgets["api_settings"]["provider"].currentTextChanged.connect(
-            self._update_credential_status
-        )
-        self.widgets["api_settings"]["credentials_file"].editingFinished.connect(
+        api_w["provider"].currentTextChanged.connect(self._update_credential_status)
+        api_w["credentials_file"].editingFinished.connect(
             self._update_credential_status
         )
 
-    def _browse_memory_dir(self):
-        """Opens a directory picker for the optional shared-universe vault."""
+    def _browse_memory_dir(self) -> None:
         current = self.widgets["api_settings"]["memory_dir"].text().strip()
         selected = QFileDialog.getExistingDirectory(
             self, "Select Basic Memory Backing Directory", current
@@ -314,8 +332,7 @@ class MainWindow(QMainWindow):
         if selected:
             self.widgets["api_settings"]["memory_dir"].setText(selected)
 
-    def _current_api_config(self) -> dict:
-        """Builds a minimal config dict for credential-store lookups from the GUI."""
+    def _current_api_config(self) -> dict[str, Any]:
         return {
             "api_settings": {
                 "credentials_file": self.widgets["api_settings"][
@@ -324,14 +341,13 @@ class MainWindow(QMainWindow):
             }
         }
 
-    def _update_credential_status(self):
-        """Refreshes the live credential status label for the selected provider."""
+    def _update_credential_status(self) -> None:
         provider = self.widgets["api_settings"]["provider"].currentText()
         try:
             store = get_credential_store(self._current_api_config())
             has_key = bool(store.get(provider))
-        except Exception as e:
-            self.credential_status_label.setText(f"Could not read credentials: {e}")
+        except Exception as exc:
+            self.credential_status_label.setText(f"Could not read credentials: {exc}")
             return
         if has_key:
             self.credential_status_label.setText(
@@ -346,8 +362,7 @@ class MainWindow(QMainWindow):
                 f"No credential stored for '{provider}'."
             )
 
-    def _save_provider_api_key(self):
-        """Stores the entered API key for the selected provider in the credentials file."""
+    def _save_provider_api_key(self) -> None:
         provider = self.widgets["api_settings"]["provider"].currentText()
         api_key = self.widgets["api_settings"]["api_key_input"].text().strip()
         if not api_key:
@@ -356,15 +371,12 @@ class MainWindow(QMainWindow):
         try:
             get_credential_store(self._current_api_config()).set(provider, api_key)
             self.widgets["api_settings"]["api_key_input"].clear()
-            self.log_text_area.append(
-                f"Saved API key for provider '{provider}' to the credentials file."
-            )
-        except Exception as e:
-            self.log_text_area.append(f"Error saving API key: {e}")
+            self.log_text_area.append(f"Saved API key for provider '{provider}'.")
+        except Exception as exc:
+            self.log_text_area.append(f"Error saving API key: {exc}")
         self._update_credential_status()
 
-    def _delete_provider_api_key(self):
-        """Deletes the stored API key for the selected provider."""
+    def _delete_provider_api_key(self) -> None:
         provider = self.widgets["api_settings"]["provider"].currentText()
         try:
             get_credential_store(self._current_api_config()).delete(provider)
@@ -372,11 +384,11 @@ class MainWindow(QMainWindow):
             self.log_text_area.append(
                 f"Deleted stored API key for provider '{provider}'."
             )
-        except Exception as e:
-            self.log_text_area.append(f"Error deleting API key: {e}")
+        except Exception as exc:
+            self.log_text_area.append(f"Error deleting API key: {exc}")
         self._update_credential_status()
 
-    def _create_style_tab(self):
+    def _create_style_tab(self) -> None:
         tab = QWidget()
         layout = QFormLayout(tab)
         self.tabs.addTab(tab, "Style")
@@ -392,24 +404,16 @@ class MainWindow(QMainWindow):
 
         margins_group = QGroupBox("Margins (mm)")
         margins_layout = QFormLayout(margins_group)
-        self.widgets["style_params"]["margins_mm"]["top"] = QSpinBox()
-        margins_layout.addRow("Top:", self.widgets["style_params"]["margins_mm"]["top"])
-        self.widgets["style_params"]["margins_mm"]["bottom"] = QSpinBox()
-        margins_layout.addRow(
-            "Bottom:", self.widgets["style_params"]["margins_mm"]["bottom"]
-        )
-        self.widgets["style_params"]["margins_mm"]["left"] = QSpinBox()
-        margins_layout.addRow(
-            "Left (Outside):", self.widgets["style_params"]["margins_mm"]["left"]
-        )
-        self.widgets["style_params"]["margins_mm"]["right"] = QSpinBox()
-        margins_layout.addRow(
-            "Right (Inside):", self.widgets["style_params"]["margins_mm"]["right"]
-        )
-        self.widgets["style_params"]["margins_mm"]["gutter"] = QSpinBox()
-        margins_layout.addRow(
-            "Gutter:", self.widgets["style_params"]["margins_mm"]["gutter"]
-        )
+        for key, label in (
+            ("top", "Top:"),
+            ("bottom", "Bottom:"),
+            ("left", "Left (Outside):"),
+            ("right", "Right (Inside):"),
+            ("gutter", "Gutter:"),
+        ):
+            spin = QSpinBox()
+            self.widgets["style_params"]["margins_mm"][key] = spin
+            margins_layout.addRow(label, spin)
         layout.addRow(margins_group)
 
         math_group = QGroupBox("Math Rendering")
@@ -436,7 +440,7 @@ class MainWindow(QMainWindow):
         )
         layout.addRow(math_group)
 
-    def _create_output_debug_tab(self):
+    def _create_output_debug_tab(self) -> None:
         tab = QWidget()
         layout = QFormLayout(tab)
         self.tabs.addTab(tab, "Output & Debug")
@@ -458,7 +462,7 @@ class MainWindow(QMainWindow):
             "Log File Path:", self.widgets["debug_options"]["log_output_path"]
         )
 
-    def _create_log_area(self):
+    def _create_log_area(self) -> None:
         log_group = QGroupBox("Logs")
         log_layout = QVBoxLayout(log_group)
         self.log_text_area = QTextEdit()
@@ -466,214 +470,213 @@ class MainWindow(QMainWindow):
         log_layout.addWidget(self.log_text_area)
         self.main_layout.addWidget(log_group)
 
-        # Setup logging handler
         self.log_handler = QTextEditHandler()
         self.log_handler.new_log_record.connect(self.append_log_message)
         logging.getLogger().addHandler(self.log_handler)
         logging.getLogger().setLevel(logging.INFO)
 
-    def _create_buttons(self):
+    def _create_buttons(self) -> None:
         button_layout = QHBoxLayout()
         self.save_button = QPushButton("Save Config")
         self.save_button.clicked.connect(self.save_config_from_gui)
+        self.reassemble_button = QPushButton("Re-assemble DOCX")
+        self.reassemble_button.clicked.connect(self.reassemble_docx)
         self.run_button = QPushButton("Run Generation")
         self.run_button.clicked.connect(self.run_generation)
+        self.stop_button = QPushButton("Stop")
+        self.stop_button.setEnabled(False)
+        self.stop_button.clicked.connect(self.request_stop)
         button_layout.addStretch()
         button_layout.addWidget(self.save_button)
+        button_layout.addWidget(self.reassemble_button)
         button_layout.addWidget(self.run_button)
+        button_layout.addWidget(self.stop_button)
         self.main_layout.addLayout(button_layout)
 
-    def load_config_to_gui(self):
-        # Generation Params
+    def load_config_to_gui(self) -> None:
         gen_params = self.config.get("generation_params", {})
-        for key, widget in self.widgets["generation_params"].items():
-            value = gen_params.get(key)
-            if value is not None:
-                if isinstance(widget, QLineEdit) or isinstance(widget, QTextEdit):
-                    widget.setText(str(value))
-                elif isinstance(widget, QCheckBox):
-                    widget.setChecked(bool(value))
-                elif isinstance(widget, QSpinBox) or isinstance(widget, QDoubleSpinBox):
-                    widget.setValue(value)
-                elif isinstance(widget, QComboBox):
-                    widget.setCurrentText(str(value))
-
-        # API Settings
-        api_settings = self.config.get("api_settings", {})
-        available_providers = get_available_provider_names()
-        current_provider = api_settings.get("provider", "llama_cpp")
-        if current_provider not in available_providers:
-            current_provider = "llama_cpp"
-        self.widgets["api_settings"]["provider"].setCurrentText(current_provider)
+        gen_w = self.widgets["generation_params"]
         for key in (
-            "model",
-            "base_url",
-            "credentials_file",
+            "main_topic",
+            "book_instructions",
+            "author_name",
+            "book_title",
+            "book_subtitle",
+            "setting",
+            "writing_tone",
+            "random_topic_seed",
         ):
-            value = api_settings.get(key)
-            if value is not None:
-                self.widgets["api_settings"][key].setText(str(value))
-        thinking_level = str(api_settings.get("thinking_level") or "")
-        if thinking_level in THINKING_LEVEL_CHOICES:
-            self.widgets["api_settings"]["thinking_level"].setCurrentText(
-                thinking_level
-            )
-        thinking_format = str(api_settings.get("thinking_format") or "")
-        if thinking_format in THINKING_FORMAT_CHOICES:
-            self.widgets["api_settings"]["thinking_format"].setCurrentText(
-                thinking_format
-            )
-        self.widgets["api_settings"]["max_tokens"].setValue(
-            int(api_settings.get("max_tokens") or 0)
+            val = gen_params.get(key)
+            if val is not None:
+                gen_w[key].setText(str(val))
+        gen_w["author_gender"].setCurrentText(
+            str(gen_params.get("author_gender") or "")
         )
-        self.widgets["api_settings"]["max_turns"].setValue(
-            int(api_settings.get("max_turns") or 8)
-        )
-        enable_mem = api_settings.get(
-            "enable_memory_tools",
-            api_settings.get("enable_scratchpad_tools", True),
-        )
-        self.widgets["api_settings"]["enable_memory_tools"].setChecked(bool(enable_mem))
-        self.widgets["api_settings"]["memory_semantic_search"].setChecked(
+        for key in (
+            "target_chapters",
+            "max_chapters",
+            "target_words_per_chapter",
+            "max_revision_rounds",
+        ):
+            if gen_params.get(key) is not None:
+                gen_w[key].setValue(int(gen_params[key]))
+
+        fm_cfg = gen_params.get("front_matter", {})
+        for key, combo in gen_w["front_matter"].items():
+            combo.setCurrentText(_toggle_to_combo_text(fm_cfg.get(key, "auto")))
+
+        bm_cfg = gen_params.get("back_matter", {})
+        for key, combo in gen_w["back_matter"].items():
+            combo.setCurrentText(_toggle_to_combo_text(bm_cfg.get(key, "auto")))
+
+        api_settings = self.config.get("api_settings", {})
+        api_w = self.widgets["api_settings"]
+        available = get_available_provider_names()
+        provider = str(api_settings.get("provider") or "llama_cpp")
+        if provider not in available:
+            provider = "llama_cpp"
+        api_w["provider"].setCurrentText(provider)
+        for key in ("model", "base_url", "credentials_file"):
+            if api_settings.get(key) is not None:
+                api_w[key].setText(str(api_settings[key]))
+
+        tl = str(api_settings.get("thinking_level") or "")
+        if tl in THINKING_LEVEL_CHOICES:
+            api_w["thinking_level"].setCurrentText(tl)
+        tf = str(api_settings.get("thinking_format") or "")
+        if tf in THINKING_FORMAT_CHOICES:
+            api_w["thinking_format"].setCurrentText(tf)
+
+        api_w["max_tokens"].setValue(int(api_settings.get("max_tokens") or 0))
+        api_w["max_turns"].setValue(int(api_settings.get("max_turns") or 0))
+        api_w["context_window"].setValue(int(api_settings.get("context_window") or 0))
+        api_w["memory_semantic_search"].setChecked(
             bool(api_settings.get("memory_semantic_search", True))
         )
-        self.widgets["api_settings"]["memory_consolidation_interval"].setValue(
+        api_w["memory_consolidation_interval"].setValue(
             int(api_settings.get("memory_consolidation_interval", 10))
         )
-        self.widgets["api_settings"]["timeout_seconds"].setValue(
+        api_w["timeout_seconds"].setValue(
             int(api_settings.get("timeout_seconds") or 180)
         )
-
-        self.widgets["api_settings"]["base_cache_dir"].setText(
-            api_settings.get("base_cache_dir", "output/api_cache")
+        api_w["base_cache_dir"].setText(
+            str(api_settings.get("base_cache_dir") or "output/api_cache")
         )
-        self.widgets["api_settings"]["base_memory_dir"].setText(
-            api_settings.get(
-                "base_memory_dir",
-                api_settings.get("base_scratchpad_dir", "output/memory"),
-            )
+        api_w["base_memory_dir"].setText(
+            str(api_settings.get("base_memory_dir") or "output/memory")
         )
-        self.widgets["api_settings"]["memory_dir"].setText(
-            str(api_settings.get("memory_dir") or "")
-        )
-        self.widgets["api_settings"]["basic_memory_command"].setText(
+        api_w["memory_dir"].setText(str(api_settings.get("memory_dir") or ""))
+        api_w["basic_memory_command"].setText(
             str(api_settings.get("basic_memory_command") or "")
         )
-        self.widgets["api_settings"]["default_max_retries"].setValue(
-            api_settings.get("default_max_retries", 10)
+        api_w["default_max_retries"].setValue(
+            int(api_settings.get("default_max_retries") or 10)
         )
-        self.widgets["api_settings"]["default_retry_delay_seconds"].setValue(
-            api_settings.get("default_retry_delay_seconds", 30)
+        api_w["default_retry_delay_seconds"].setValue(
+            int(api_settings.get("default_retry_delay_seconds") or 5)
         )
         self._update_credential_status()
 
-        # Style Params
         style_params = self.config.get("style_params", {})
         for key, widget in self.widgets["style_params"].items():
             if key == "margins_mm":
                 continue
-            value = style_params.get(key)
-            if value is not None:
+            val = style_params.get(key)
+            if val is not None:
                 if isinstance(widget, QLineEdit):
-                    widget.setText(str(value))
+                    widget.setText(str(val))
                 elif isinstance(widget, QComboBox):
-                    widget.setCurrentText(str(value))
+                    widget.setCurrentText(str(val))
                 else:
-                    widget.setValue(value)
-
+                    widget.setValue(val)
         margins = style_params.get("margins_mm", {})
         for key, widget in self.widgets["style_params"]["margins_mm"].items():
-            widget.setValue(margins.get(key, 15))
+            widget.setValue(int(margins.get(key, 15)))
 
-        # Output & Debug
         self.widgets["output_dir"].setText(
-            self.config.get("output_dir", "output/generated_books")
+            str(self.config.get("output_dir") or "output/generated_books")
         )
-        debug_options = self.config.get("debug_options", {})
+        debug_opts = self.config.get("debug_options", {})
         self.widgets["debug_options"]["verbose_debug"].setChecked(
-            debug_options.get("verbose_debug", False)
+            bool(debug_opts.get("verbose_debug", False))
         )
         self.widgets["debug_options"]["save_intermediate_html"].setChecked(
-            debug_options.get("save_intermediate_html", False)
+            bool(debug_opts.get("save_intermediate_html", False))
         )
         self.widgets["debug_options"]["log_output_path"].setText(
-            debug_options.get("log_output_path", "")
+            str(debug_opts.get("log_output_path") or "")
         )
 
-    def save_config_from_gui(self):
-        # Generation Params
-        for key, widget in self.widgets["generation_params"].items():
-            if isinstance(widget, QLineEdit) or isinstance(widget, QTextEdit):
-                self.config["generation_params"][key] = (
-                    widget.toPlainText()
-                    if isinstance(widget, QTextEdit)
-                    else widget.text()
-                )
-            elif isinstance(widget, QCheckBox):
-                self.config["generation_params"][key] = widget.isChecked()
-            elif isinstance(widget, QSpinBox) or isinstance(widget, QDoubleSpinBox):
-                self.config["generation_params"][key] = widget.value()
-            elif isinstance(widget, QComboBox):
-                self.config["generation_params"][key] = widget.currentText()
+    def save_config_from_gui(self) -> None:
+        gen_w = self.widgets["generation_params"]
+        gen_out: dict[str, Any] = {
+            "author_name": gen_w["author_name"].text().strip(),
+            "author_gender": gen_w["author_gender"].currentText(),
+            "main_topic": gen_w["main_topic"].toPlainText().strip(),
+            "book_instructions": gen_w["book_instructions"].toPlainText().strip(),
+            "book_title": gen_w["book_title"].text().strip(),
+            "book_subtitle": gen_w["book_subtitle"].text().strip(),
+            "setting": gen_w["setting"].toPlainText().strip(),
+            "writing_tone": gen_w["writing_tone"].text().strip(),
+            "random_topic_seed": gen_w["random_topic_seed"].text().strip(),
+            "target_chapters": gen_w["target_chapters"].value(),
+            "max_chapters": gen_w["max_chapters"].value(),
+            "target_words_per_chapter": gen_w["target_words_per_chapter"].value(),
+            "max_revision_rounds": gen_w["max_revision_rounds"].value(),
+            "front_matter": {
+                k: _combo_text_to_config_val(c.currentText())
+                for k, c in gen_w["front_matter"].items()
+            },
+            "back_matter": {
+                k: _combo_text_to_config_val(c.currentText())
+                for k, c in gen_w["back_matter"].items()
+            },
+        }
+        self.config["generation_params"] = gen_out
 
-        # API Settings
         api_settings = self.config.setdefault("api_settings", {})
-        api_settings["provider"] = self.widgets["api_settings"][
-            "provider"
-        ].currentText()
-        for key in (
-            "model",
-            "base_url",
-            "thinking_level",
-            "thinking_format",
-            "credentials_file",
-        ):
-            api_settings[key] = self.widgets["api_settings"][key].text().strip()
-        max_tokens = self.widgets["api_settings"]["max_tokens"].value()
+        api_w = self.widgets["api_settings"]
+        api_settings["provider"] = api_w["provider"].currentText()
+        for key in ("model", "base_url", "credentials_file"):
+            api_settings[key] = api_w[key].text().strip()
+        api_settings["thinking_level"] = api_w["thinking_level"].currentText()
+        api_settings["thinking_format"] = api_w["thinking_format"].currentText()
+
+        max_tokens = api_w["max_tokens"].value()
         if max_tokens > 0:
             api_settings["max_tokens"] = max_tokens
         else:
             api_settings.pop("max_tokens", None)
-        api_settings["max_turns"] = self.widgets["api_settings"]["max_turns"].value()
-        api_settings["enable_memory_tools"] = self.widgets["api_settings"][
-            "enable_memory_tools"
-        ].isChecked()
-        api_settings["memory_semantic_search"] = self.widgets["api_settings"][
+
+        api_settings["max_turns"] = api_w["max_turns"].value()
+        api_settings["context_window"] = api_w["context_window"].value()
+        api_settings["memory_semantic_search"] = api_w[
             "memory_semantic_search"
         ].isChecked()
-        api_settings["memory_consolidation_interval"] = self.widgets["api_settings"][
+        api_settings["memory_consolidation_interval"] = api_w[
             "memory_consolidation_interval"
         ].value()
-        api_settings["timeout_seconds"] = self.widgets["api_settings"][
-            "timeout_seconds"
-        ].value()
-        # Remove legacy keys if present
-        api_settings.pop("llama_cpp", None)
-        api_settings.pop("llama.cpp", None)
-        api_settings.pop("enable_scratchpad_tools", None)
-        api_settings.pop("base_scratchpad_dir", None)
-
-        api_settings["base_cache_dir"] = self.widgets["api_settings"][
-            "base_cache_dir"
-        ].text()
-        api_settings["base_memory_dir"] = self.widgets["api_settings"][
-            "base_memory_dir"
-        ].text()
-        api_settings["memory_dir"] = (
-            self.widgets["api_settings"]["memory_dir"].text().strip()
-        )
+        api_settings["timeout_seconds"] = api_w["timeout_seconds"].value()
+        api_settings["base_cache_dir"] = api_w["base_cache_dir"].text().strip()
+        api_settings["base_memory_dir"] = api_w["base_memory_dir"].text().strip()
+        api_settings["memory_dir"] = api_w["memory_dir"].text().strip()
         api_settings["basic_memory_command"] = (
-            self.widgets["api_settings"]["basic_memory_command"].text().strip()
+            api_w["basic_memory_command"].text().strip()
         )
-        api_settings["default_max_retries"] = self.widgets["api_settings"][
-            "default_max_retries"
-        ].value()
-        api_settings["default_retry_delay_seconds"] = self.widgets["api_settings"][
+        api_settings["default_max_retries"] = api_w["default_max_retries"].value()
+        api_settings["default_retry_delay_seconds"] = api_w[
             "default_retry_delay_seconds"
         ].value()
+        for legacy in (
+            "llama_cpp",
+            "llama.cpp",
+            "enable_memory_tools",
+            "enable_scratchpad_tools",
+            "base_scratchpad_dir",
+        ):
+            api_settings.pop(legacy, None)
 
-        # Style Params
-        style_params = self.config["style_params"]
+        style_params = self.config.setdefault("style_params", {})
         for key, widget in self.widgets["style_params"].items():
             if key == "margins_mm":
                 continue
@@ -684,67 +687,110 @@ class MainWindow(QMainWindow):
                 if isinstance(widget, QComboBox)
                 else widget.value()
             )
-
+        style_params.setdefault("margins_mm", {})
         for key, widget in self.widgets["style_params"]["margins_mm"].items():
             style_params["margins_mm"][key] = widget.value()
 
-        # Output & Debug
-        self.config["output_dir"] = self.widgets["output_dir"].text()
-        debug_options = self.config["debug_options"]
-        debug_options["verbose_debug"] = self.widgets["debug_options"][
+        self.config["output_dir"] = self.widgets["output_dir"].text().strip()
+        debug_opts = self.config.setdefault("debug_options", {})
+        debug_opts["verbose_debug"] = self.widgets["debug_options"][
             "verbose_debug"
         ].isChecked()
-        debug_options["save_intermediate_html"] = self.widgets["debug_options"][
+        debug_opts["save_intermediate_html"] = self.widgets["debug_options"][
             "save_intermediate_html"
         ].isChecked()
-        debug_options["log_output_path"] = self.widgets["debug_options"][
-            "log_output_path"
-        ].text()
+        debug_opts["log_output_path"] = (
+            self.widgets["debug_options"]["log_output_path"].text().strip()
+        )
 
         try:
-            with open(self.config_path, "w") as f:
-                yaml.dump(self.config, f, default_flow_style=False, sort_keys=False)
+            with open(self.config_path, "w", encoding="utf-8") as handle:
+                yaml.dump(
+                    self.config,
+                    handle,
+                    default_flow_style=False,
+                    sort_keys=False,
+                )
             self.log_text_area.append("Configuration saved successfully.")
-        except Exception as e:
-            self.log_text_area.append(f"Error saving configuration: {e}")
+        except Exception as exc:
+            self.log_text_area.append(f"Error saving configuration: {exc}")
 
-    def run_generation(self):
+    def _set_running_ui_state(self, running: bool) -> None:
+        self.run_button.setEnabled(not running)
+        self.reassemble_button.setEnabled(not running)
+        self.save_button.setEnabled(not running)
+        self.stop_button.setEnabled(running)
+
+    def run_generation(self) -> None:
+        self._start_worker(assemble_only=False)
+
+    def reassemble_docx(self) -> None:
+        self._start_worker(assemble_only=True)
+
+    def request_stop(self) -> None:
+        if self.stop_event is not None:
+            self.stop_event.set()
+            self.stop_button.setEnabled(False)
+            self.log_text_area.append(
+                "Pause requested: will stop cleanly at the next checkpoint..."
+            )
+
+    def _start_worker(self, *, assemble_only: bool) -> None:
         self.save_config_from_gui()
-        self.log_text_area.append("Starting book generation process...")
-        self.run_button.setEnabled(False)
-        self.save_button.setEnabled(False)
-
-        # Run in a separate thread
-        thread = threading.Thread(target=self._run_process_in_thread)
+        self.stop_event = threading.Event()
+        self._set_running_ui_state(True)
+        self.log_text_area.append(
+            "Starting DOCX/Markdown re-assembly..."
+            if assemble_only
+            else "Starting book generation process..."
+        )
+        thread = threading.Thread(
+            target=self._run_process_in_thread,
+            kwargs={"assemble_only": assemble_only},
+            daemon=True,
+        )
         thread.start()
 
-    def _run_process_in_thread(self):
+    def _run_process_in_thread(self, *, assemble_only: bool) -> None:
         try:
-            run_generation_process()
-            self.log_handler.new_log_record.emit(
-                "Generation process completed successfully."
+            result = run_generation_process(
+                assemble_only=assemble_only,
+                stop_event=self.stop_event,
+                topic_callback=lambda topic: self.topic_updated.emit(topic),
             )
-        except Exception as e:
+            status = result.get("status", "complete")
             self.log_handler.new_log_record.emit(
-                f"An error occurred during generation: {e}"
+                f"Worker finished with status: {status}."
+            )
+        except Exception as exc:
+            self.log_handler.new_log_record.emit(
+                f"An error occurred during execution: {exc}"
             )
         finally:
-            # Re-enable buttons on the main thread
-            QApplication.instance().postEvent(self, QEvent(QEvent.Type.User + 1))
+            app = QApplication.instance()
+            if app is not None:
+                app.postEvent(self, QEvent(_DONE_EVENT_TYPE))
 
-    def event(self, event):
-        if event.type() == QEvent.Type.User + 1:
-            self.run_button.setEnabled(True)
-            self.save_button.setEnabled(True)
+    @Slot(str)  # type: ignore[untyped-decorator]
+    def _on_topic_updated(self, topic: str) -> None:
+        widget = self.widgets["generation_params"]["main_topic"]
+        if not widget.toPlainText().strip() and topic.strip():
+            widget.setText(topic)
+
+    def event(self, event: QEvent) -> bool:
+        if event.type() == _DONE_EVENT_TYPE:
+            self._set_running_ui_state(False)
+            self.stop_event = None
             return True
         return super().event(event)
 
-    @Slot(str)
-    def append_log_message(self, message):
+    @Slot(str)  # type: ignore[untyped-decorator]
+    def append_log_message(self, message: str) -> None:
         self.log_text_area.append(message)
 
 
-def main():
+def main() -> None:
+    """Launches the PySide6 GUI."""
     app = QApplication(sys.argv)
     window = MainWindow()
     window.show()
