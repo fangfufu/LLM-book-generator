@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import logging
 import pathlib
@@ -31,6 +32,7 @@ from src.generators.fiction import (
     generate_fiction_chapter_outline,
     generate_location_list,
     generate_overall_story,
+    generate_universe_taxonomy,
     summarize_fiction_chapter,
 )
 from src.generators.non_fiction import (
@@ -38,195 +40,306 @@ from src.generators.non_fiction import (
     generate_section_content,
     generate_section_titles,
 )
-from src.generators.scratchpad import (
-    get_scratchpad_dir,
-    has_initialized_scratchpad,
-    init_scratchpad,
-    load_chapter_from_scratchpad,
-    load_character_summary_text,
-    load_characters_from_scratchpad,
-    load_location_summary_text,
-    load_locations_from_scratchpad,
-    save_chapter_content,
-    save_chapter_summary,
-    update_scratchpad_entities,
-)
 from src.llm import get_configured_model_name, verify_provider_connection
+from src.memory import (
+    BookMemoryStore,
+    compute_book_slug,
+    get_consolidation_interval,
+    resolve_memory_dir,
+    split_frontmatter,
+    verify_basic_memory,
+)
 from src.utils import sanitize_filename
 
 
-def run_generation_process_fiction(config, output_base_dir, equation_image_dir):
+def run_generation_process_fiction(
+    config,
+    output_base_dir,
+    equation_image_dir,
+    *,
+    memory_store=None,
+):
     logging.info("Starting fiction book generation process...")
     start_time = time.time()
     generation_params = config.get("generation_params", {})
-    book_title = generation_params.get("book_title")
+    book_title = generation_params.get("book_title") or "Untitled Fiction"
     writing_tone = generation_params.get("writing_tone")
+    main_topic = generation_params.get("main_topic") or book_title
+    book_slug = compute_book_slug(main_topic)
 
-    scratchpad_dir = get_scratchpad_dir(config)
-    logging.info(f"Using scratchpad directory: {scratchpad_dir}")
-
-    # 1. Create an overall story based on the prompt.
-    logging.info("--- Generating Overall Story ---")
-    overall_story = generate_overall_story(config, writing_tone=writing_tone)
-    if not overall_story:
-        logging.critical("Fatal: Failed to generate the overall story. Exiting.")
-        sys.exit(1)
-
-    # 2 & 3. Create or load characters and locations from scratchpad
-    if has_initialized_scratchpad(scratchpad_dir):
-        logging.info(
-            "--- Reusing existing character and location notes from scratchpad ---"
-        )
-        character_list = load_characters_from_scratchpad(scratchpad_dir)
-        location_list = load_locations_from_scratchpad(scratchpad_dir)
-        generation_params["character_list"] = character_list
+    if memory_store is not None:
+        store_ctx = contextlib.nullcontext(memory_store)
     else:
-        # 2. Create a list of characters.
-        logging.info("--- Generating Character List ---")
-        character_list = generate_character_list(
-            config, book_title, overall_story=overall_story
+        vault_dir = resolve_memory_dir(config)
+        logging.info(
+            "Using Basic Memory vault directory: %s (book_slug='%s')",
+            vault_dir,
+            book_slug,
+        )
+        store_ctx = BookMemoryStore.open_mcp(
+            config, book_slug=book_slug, book_title=book_title
         )
 
-        # 3. Create a list of locations.
-        logging.info("--- Generating Location List ---")
-        location_list = generate_location_list(config, overall_story)
+    consolidation_interval = get_consolidation_interval(config)
 
-        # Initialize scratchpad folders, summary.md files, and individual markdown notes
-        init_scratchpad(scratchpad_dir, character_list, location_list)
-
-    # 4. Break down the story into chapters.
-    logging.info("--- Generating Fiction Chapter Outline (Titles and Summaries) ---")
-    fiction_chapter_count = generation_params.get("fiction_chapter_count", 20)
-    character_context_for_prompts = load_character_summary_text(
-        scratchpad_dir
-    ) or format_character_list_for_prompt(character_list)
-    location_context_for_prompts = load_location_summary_text(
-        scratchpad_dir
-    ) or format_location_list_for_prompt(location_list)
-    chapters = generate_fiction_chapter_outline(
-        config,
-        overall_story,
-        character_context_for_prompts,
-        location_context_for_prompts,
-        fiction_chapter_count,
-        writing_tone,
-    )
-    if not chapters:
-        logging.critical("Fatal: Failed to generate chapter outline. Exiting.")
-        sys.exit(1)
-
-    # 5. Write each chapter (single-pass agentic generation using scratchpad tools).
-    logging.info("--- Generating Fiction Chapter Content (Single-Pass Scratchpad) ---")
-    body_matter = {}
-    previous_chapters_summaries = []
-
-    for i, chapter in enumerate(chapters):
-        chapter_title = chapter.get("title")
-        chapter_summary = chapter.get("summary")
-        chapter_num = i + 1
-        logging.info(f"--- Processing Chapter {chapter_num}: '{chapter_title}' ---")
-
-        # Interruption check: reuse completed chapter from scratchpad if available
-        cached_chapter = load_chapter_from_scratchpad(scratchpad_dir, chapter_num)
-        if cached_chapter:
+    with store_ctx as store:
+        # 1-3. Handle 3 startup states: resume book, new book in shared
+        # universe, or fresh vault bootstrap.
+        overall_story = None
+        if store.has_initialised_book():
             logging.info(
-                f"Chapter {chapter_num} ('{chapter_title}') already completed in scratchpad. Reusing content."
+                "--- Resuming initialised book '%s' from Basic Memory ---",
+                book_slug,
             )
-            final_content = cached_chapter["content"]
-            body_matter[chapter_title] = [{"title": "", "content": final_content}]
-            summary_to_record = cached_chapter.get("summary") or chapter_summary
-            if summary_to_record:
-                chapter["summary"] = summary_to_record
-            if chapter_title and summary_to_record:
-                previous_chapters_summaries.append(
-                    f"Chapter {chapter_num} ('{chapter_title}'): {summary_to_record.strip()}"
+            story_note = store._read_note_json(store.overall_story_path)
+            if story_note and story_note.get("content"):
+                _, story_body = split_frontmatter(str(story_note["content"]))
+                # Strip leading '# Title' heading if present.
+                lines = story_body.strip().splitlines()
+                if lines and lines[0].startswith("# "):
+                    story_body = "\n".join(lines[1:]).strip()
+                overall_story = story_body.strip() or None
+            if not overall_story:
+                overall_story = generate_overall_story(
+                    config, writing_tone=writing_tone
                 )
-            continue
+            if not overall_story:
+                logging.critical(
+                    "Fatal: Failed to load or generate the overall story. Exiting."
+                )
+                sys.exit(1)
+            character_list = store.load_characters()
+            location_list = store.load_locations()
+            generation_params["character_list"] = character_list
+        elif store.has_existing_universe():
+            logging.info(
+                "--- Bootstrapping new book '%s' inside existing shared universe ---",
+                book_title,
+            )
+            universe_context = store.build_universe_context()
+            overall_story = generate_overall_story(
+                config,
+                writing_tone=writing_tone,
+                universe_context=universe_context,
+            )
+            if not overall_story:
+                logging.critical(
+                    "Fatal: Failed to generate the overall story. Exiting."
+                )
+                sys.exit(1)
 
-        previous_chapters_summary_str = "\n".join(previous_chapters_summaries)
-        if not previous_chapters_summary_str:
-            previous_chapters_summary_str = "This is the first chapter."
+            store.discover_or_seed_taxonomy()
+            logging.info("--- Generating Character List (Shared Universe) ---")
+            character_list = generate_character_list(
+                config,
+                book_title,
+                overall_story=overall_story,
+                existing_characters_context=store.build_character_overview(),
+            )
+            logging.info("--- Generating Location List (Shared Universe) ---")
+            location_list = generate_location_list(
+                config,
+                overall_story,
+                existing_locations_context=store.build_location_overview(),
+            )
+            store.initialise_book_memory(
+                character_list,
+                location_list,
+                overall_story=overall_story,
+            )
+            character_list = store.load_characters()
+            location_list = store.load_locations()
+            generation_params["character_list"] = character_list
+        else:
+            logging.info("--- Generating Overall Story ---")
+            overall_story = generate_overall_story(config, writing_tone=writing_tone)
+            if not overall_story:
+                logging.critical(
+                    "Fatal: Failed to generate the overall story. Exiting."
+                )
+                sys.exit(1)
 
-        # Single-pass chapter generation; the agent queries scratchpad notes on demand
-        char_summary_str = load_character_summary_text(scratchpad_dir)
-        loc_summary_str = load_location_summary_text(scratchpad_dir)
+            logging.info("--- Generating Universe Taxonomy ---")
+            proposed_categories = generate_universe_taxonomy(config, overall_story)
 
-        final_content = generate_fiction_chapter(
+            logging.info("--- Generating Character List ---")
+            character_list = generate_character_list(
+                config, book_title, overall_story=overall_story
+            )
+
+            logging.info("--- Generating Location List ---")
+            location_list = generate_location_list(config, overall_story)
+
+            store.initialise_book_memory(
+                character_list,
+                location_list,
+                overall_story=overall_story,
+                proposed_categories=proposed_categories,
+            )
+
+        # 4. Break down the story into chapters.
+        logging.info(
+            "--- Generating Fiction Chapter Outline (Titles and Summaries) ---"
+        )
+        fiction_chapter_count = generation_params.get("fiction_chapter_count", 20)
+        character_context_for_prompts = (
+            store.build_character_overview()
+            or format_character_list_for_prompt(character_list)
+        )
+        location_context_for_prompts = (
+            store.build_location_overview()
+            or format_location_list_for_prompt(location_list)
+        )
+        chapters = generate_fiction_chapter_outline(
             config,
-            previous_chapters_summary_str,
-            chapter_title,
-            chapter_summary,
-            character_summary=char_summary_str,
-            location_summary=loc_summary_str,
-            writing_tone=writing_tone,
-            chapter_num=chapter_num,
-            scratchpad_dir=scratchpad_dir,
+            overall_story,
+            character_context_for_prompts,
+            location_context_for_prompts,
+            fiction_chapter_count,
+            writing_tone,
         )
-        save_chapter_content(
-            scratchpad_dir,
-            chapter_num,
-            chapter_title,
-            final_content,
-        )
-        body_matter[chapter_title] = [{"title": "", "content": final_content}]
+        if not chapters:
+            logging.critical("Fatal: Failed to generate chapter outline. Exiting.")
+            sys.exit(1)
+        store.save_chapter_outline(chapters)
 
-        # Summarize the final generated content
-        if final_content and "Content generation failed" not in final_content:
-            new_summary = summarize_fiction_chapter(
-                config, chapter_title, final_content, writing_tone
+        # 5. Write each chapter (single-pass agentic generation backed by
+        # Basic Memory).
+        logging.info("--- Generating Fiction Chapter Content (Basic Memory) ---")
+        body_matter = {}
+        previous_chapters_summaries = []
+        recently_touched: list[str] = []
+
+        for i, chapter in enumerate(chapters):
+            chapter_title = chapter.get("title")
+            chapter_summary = chapter.get("summary")
+            chapter_num = i + 1
+            logging.info(
+                "--- Processing Chapter %d: '%s' ---",
+                chapter_num,
+                chapter_title,
             )
-            if new_summary:
+
+            cached_chapter = store.load_chapter_checkpoint(chapter_num)
+            if cached_chapter:
                 logging.info(
-                    f"Successfully summarized chapter '{chapter_title}' based on its content."
+                    "Chapter %d ('%s') already completed in Basic Memory. "
+                    "Reusing content.",
+                    chapter_num,
+                    chapter_title,
                 )
-                chapter_summary = new_summary
+                final_content = cached_chapter["content"]
+                body_matter[chapter_title] = [{"title": "", "content": final_content}]
+                summary_to_record = cached_chapter.get("summary") or chapter_summary
+                if summary_to_record:
+                    chapter["summary"] = summary_to_record
+                if chapter_title and summary_to_record:
+                    previous_chapters_summaries.append(
+                        f"Chapter {chapter_num} ('{chapter_title}'): "
+                        f"{summary_to_record.strip()}"
+                    )
+                continue
+
+            previous_chapters_summary_str = "\n".join(previous_chapters_summaries)
+            if not previous_chapters_summary_str:
+                previous_chapters_summary_str = "This is the first chapter."
+
+            char_summary_str = store.build_character_overview()
+            loc_summary_str = store.build_location_overview()
+
+            final_content = generate_fiction_chapter(
+                config,
+                previous_chapters_summary_str,
+                chapter_title,
+                chapter_summary,
+                character_summary=char_summary_str,
+                location_summary=loc_summary_str,
+                writing_tone=writing_tone,
+                chapter_num=chapter_num,
+                book_memory=store,
+            )
+            store.save_chapter_prose(chapter_num, chapter_title, final_content)
+            body_matter[chapter_title] = [{"title": "", "content": final_content}]
+
+            if final_content and "Content generation failed" not in final_content:
+                new_summary = summarize_fiction_chapter(
+                    config, chapter_title, final_content, writing_tone
+                )
+                if new_summary:
+                    logging.info(
+                        "Successfully summarised chapter '%s' based on its content.",
+                        chapter_title,
+                    )
+                    chapter_summary = new_summary
+                else:
+                    logging.warning(
+                        "Failed to generate a new summary for chapter '%s'. "
+                        "Falling back to original summary.",
+                        chapter_title,
+                    )
+                chapter["summary"] = chapter_summary
+                store.save_chapter_summary(chapter_num, chapter_title, chapter_summary)
+
+                logging.info(
+                    "--- Updating Basic Memory Graph after Chapter %d ---",
+                    chapter_num,
+                )
+                upd_stats = store.update_book_memory_after_chapter(
+                    config,
+                    chapter_title,
+                    final_content,
+                    chapter_num=chapter_num,
+                )
+                recently_touched.extend(upd_stats.get("paths", []))
+
+                if (
+                    consolidation_interval > 0
+                    and chapter_num % consolidation_interval == 0
+                    and recently_touched
+                ):
+                    logging.info(
+                        "--- Running Periodic Memory Consolidation after "
+                        "Chapter %d ---",
+                        chapter_num,
+                    )
+                    store.run_consolidation_pass(
+                        config, candidate_paths=recently_touched
+                    )
+                    recently_touched.clear()
             else:
                 logging.warning(
-                    f"Failed to generate a new summary for chapter '{chapter_title}'. Falling back to original summary."
+                    "Skipping summary generation and Basic Memory updates for "
+                    "chapter '%s' due to content generation failure.",
+                    chapter_title,
                 )
-            chapter["summary"] = chapter_summary
-            save_chapter_summary(
-                scratchpad_dir, chapter_num, chapter_title, chapter_summary
-            )
 
-            # Update scratchpad character and location notes based on final chapter content
-            logging.info(
-                f"--- Updating Scratchpad Entities after Chapter {chapter_num} ---"
-            )
-            update_scratchpad_entities(
-                config,
-                scratchpad_dir,
-                chapter_title,
-                final_content,
-                chapter_num=chapter_num,
-            )
+            if chapter_title and chapter_summary:
+                summary_entry = (
+                    f"Chapter {chapter_num} ('{chapter_title}'): "
+                    f"{chapter_summary.strip()}"
+                )
+                previous_chapters_summaries.append(summary_entry)
+
+        summary_parts = []
+        for i, chapter in enumerate(chapters):
+            title = chapter.get("title", "")
+            summary = chapter.get("summary", "").strip()
+            if title and summary:
+                summary_parts.append(f"Chapter {i + 1} ('{title}'): {summary}")
+
+        if summary_parts:
+            summary_context = "Chapter summaries:\n" + "\n\n".join(summary_parts)
         else:
-            logging.warning(
-                f"Skipping summary generation and scratchpad updates for chapter '{chapter_title}' due to content generation failure."
-            )
+            summary_context = "[No chapter summaries available]"
 
-        if chapter_title and chapter_summary:
-            summary_entry = (
-                f"Chapter {chapter_num} ('{chapter_title}'): {chapter_summary.strip()}"
-            )
-            previous_chapters_summaries.append(summary_entry)
-
-    summary_parts = []
-    for i, chapter in enumerate(chapters):
-        title = chapter.get("title", "")
-        summary = chapter.get("summary", "").strip()
-        if title and summary:
-            summary_parts.append(f"Chapter {i + 1} ('{title}'): {summary}")
-
-    if summary_parts:
-        summary_context = "Chapter summaries:\n" + "\n\n".join(summary_parts)
-    else:
-        summary_context = "[No chapter summaries available]"
-
-    # --- Generate Overall Summary and Save to Markdown ---
-    overall_summary_text = generate_overall_summary(config, book_title, summary_context)
-    save_summary_to_markdown(book_title, overall_summary_text, output_base_dir)
-    # --- End Overall Summary Generation ---
+        # --- Generate Overall Summary, Consolidate & Mark Book Complete ---
+        overall_summary_text = generate_overall_summary(
+            config, book_title, summary_context
+        )
+        save_summary_to_markdown(book_title, overall_summary_text, output_base_dir)
+        if consolidation_interval > 0 and recently_touched:
+            store.run_consolidation_pass(config, candidate_paths=recently_touched)
+        store.mark_book_complete(overall_summary_text or "")
 
     logging.info("--- Generating Front Matter, Back Matter, and Marketing Content ---")
     front_matter_content = generate_front_matter(
@@ -524,7 +637,7 @@ def run_generation_process_non_fiction(config, output_base_dir, equation_image_d
         logging.error("Main book DOCX file failed to save.")
 
 
-def run_generation_process(config_path=None):
+def run_generation_process(config_path=None, *, memory_dir_override=None):
     logging.info("Starting book generation process...")
     start_time = time.time()
     if config_path:
@@ -593,23 +706,10 @@ def run_generation_process(config_path=None):
     config["cache_dir"] = str(topic_specific_cache_dir)
     topic_specific_cache_dir.mkdir(parents=True, exist_ok=True)
 
-    base_scratchpad_dir_from_config = (
-        api_settings.get("base_scratchpad_dir")
-        or config.get("base_scratchpad_dir")
-        or config.get("scratchpad_dir")
-        or "scratchpad"
+    resolved_memory_dir = resolve_memory_dir(
+        config, memory_dir_override=memory_dir_override
     )
-    topic_specific_scratchpad_dir = (
-        pathlib.Path(base_scratchpad_dir_from_config)
-        / sanitized_model_name
-        / topic_dir_name
-    )
-    topic_specific_scratchpad_dir.mkdir(parents=True, exist_ok=True)
-    logging.info(
-        f"Topic-specific scratchpad directory set to: {topic_specific_scratchpad_dir}"
-    )
-    config["scratchpad_dir"] = str(topic_specific_scratchpad_dir)
-    config["scratchpad_dir_resolved"] = topic_specific_scratchpad_dir
+    logging.info("Basic Memory vault directory set to: %s", resolved_memory_dir)
 
     equation_image_dir = topic_specific_cache_dir / "equation_images"
     equation_image_dir.mkdir(parents=True, exist_ok=True)
@@ -765,8 +865,15 @@ def run_generation_process(config_path=None):
 
     if generation_params.get("is_fiction", False):
         logging.info(
-            f"Book '{book_title}' has been identified as fiction. Starting fiction generation pipeline."
+            "Book '%s' has been identified as fiction. Verifying Basic Memory "
+            "and starting fiction generation pipeline.",
+            book_title,
         )
+        try:
+            verify_basic_memory(config)
+        except RuntimeError as e:
+            logging.error("Basic Memory verification failed: %s", e)
+            sys.exit(1)
         run_generation_process_fiction(config, output_base_dir, equation_image_dir)
     else:
         logging.info(

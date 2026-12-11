@@ -370,7 +370,9 @@ Answer with only 'yes' or 'no'. Do not add any explanations, quotation marks, or
     return determined_is_non_fiction
 
 
-def generate_character_list(config, book_title, overall_story=""):
+def generate_character_list(
+    config, book_title, overall_story="", existing_characters_context=""
+):
     """
     Generates a list of character names and descriptions based on book details,
     if enabled in the config or if the book is determined to be fiction.
@@ -423,13 +425,22 @@ def generate_character_list(config, book_title, overall_story=""):
         gen_params["character_list"] = None
         return None
 
+    existing_block = ""
+    if existing_characters_context and existing_characters_context.strip():
+        existing_block = (
+            "\nExisting characters already established in this shared "
+            "universe (reuse their exact canonical names when they appear; "
+            "add newly introduced characters as well):\n"
+            f"{existing_characters_context.strip()}\n"
+        )
+
     if overall_story:
         prompt = f"""
 Based on the following overall story:
 --- STORY START ---
 {overall_story}
 --- STORY END ---
-
+{existing_block}
 Generate a list of characters.
 For each character, provide their full name and a brief description.
 of their role, personality, or significance within the story.

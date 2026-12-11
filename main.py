@@ -9,7 +9,7 @@ from src.config import load_config
 from src.orchestrator import run_generation_process
 
 
-def run_cli(config_path=None):
+def run_cli(config_path=None, memory_dir_override=None):
     """Runs the command-line book generation process."""
     # Load configuration
     if config_path:
@@ -42,7 +42,9 @@ def run_cli(config_path=None):
     )
 
     logging.info("Starting book generation process from CLI...")
-    run_generation_process(config_path=config_path)
+    run_generation_process(
+        config_path=config_path, memory_dir_override=memory_dir_override
+    )
     logging.info("Book generation process finished.")
 
 
@@ -57,6 +59,14 @@ def main():
         default=None,
         help="Path to the configuration YAML file (default: config.yaml).",
     )
+    parser.add_argument(
+        "--memory-dir",
+        default=None,
+        help=(
+            "Optional explicit Basic Memory backing directory (overrides "
+            "api_settings.memory_dir so multiple books can share a universe)."
+        ),
+    )
     args = parser.parse_args()
 
     # Configure Matplotlib to use LaTeX and load amsmath
@@ -68,7 +78,7 @@ def main():
     matplotlib.pyplot.switch_backend("Agg")
 
     if args.cli:
-        run_cli(config_path=args.config)
+        run_cli(config_path=args.config, memory_dir_override=args.memory_dir)
     else:
         # Run the GUI application
         try:

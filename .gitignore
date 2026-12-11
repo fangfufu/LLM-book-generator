@@ -193,6 +193,7 @@ venv.bak/
 # Cache and output files
 .cache/
 api_cache/
+/memory/
 scratchpad/
 logs/
 output/

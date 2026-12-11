@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -204,10 +205,20 @@ class MainWindow(QMainWindow):
         self.widgets["api_settings"]["max_turns"] = QSpinBox()
         self.widgets["api_settings"]["max_turns"].setRange(1, 50)
         tau_layout.addRow("Max Turns:", self.widgets["api_settings"]["max_turns"])
-        self.widgets["api_settings"]["enable_scratchpad_tools"] = QCheckBox(
-            "Enable Scratchpad Tools for fiction chapters"
+        self.widgets["api_settings"]["enable_memory_tools"] = QCheckBox(
+            "Enable Basic Memory tools for fiction chapters"
         )
-        tau_layout.addRow(self.widgets["api_settings"]["enable_scratchpad_tools"])
+        tau_layout.addRow(self.widgets["api_settings"]["enable_memory_tools"])
+        self.widgets["api_settings"]["memory_semantic_search"] = QCheckBox(
+            "Enable Basic Memory semantic search (hybrid FTS + embeddings)"
+        )
+        tau_layout.addRow(self.widgets["api_settings"]["memory_semantic_search"])
+        self.widgets["api_settings"]["memory_consolidation_interval"] = QSpinBox()
+        self.widgets["api_settings"]["memory_consolidation_interval"].setRange(0, 100)
+        tau_layout.addRow(
+            "Consolidation Interval (chapters, 0 = off):",
+            self.widgets["api_settings"]["memory_consolidation_interval"],
+        )
         self.widgets["api_settings"]["timeout_seconds"] = QSpinBox()
         self.widgets["api_settings"]["timeout_seconds"].setRange(5, 3600)
         tau_layout.addRow(
@@ -250,9 +261,31 @@ class MainWindow(QMainWindow):
         common_layout.addRow(
             "Cache Directory:", self.widgets["api_settings"]["base_cache_dir"]
         )
-        self.widgets["api_settings"]["base_scratchpad_dir"] = QLineEdit()
+        self.widgets["api_settings"]["base_memory_dir"] = QLineEdit()
         common_layout.addRow(
-            "Scratchpad Directory:", self.widgets["api_settings"]["base_scratchpad_dir"]
+            "Base Memory Directory:",
+            self.widgets["api_settings"]["base_memory_dir"],
+        )
+        memory_dir_layout = QHBoxLayout()
+        self.widgets["api_settings"]["memory_dir"] = QLineEdit()
+        self.widgets["api_settings"]["memory_dir"].setPlaceholderText(
+            "Leave blank for automatic per-book directory"
+        )
+        browse_memory_btn = QPushButton("Browse...")
+        browse_memory_btn.clicked.connect(self._browse_memory_dir)
+        memory_dir_layout.addWidget(self.widgets["api_settings"]["memory_dir"])
+        memory_dir_layout.addWidget(browse_memory_btn)
+        common_layout.addRow(
+            "Memory Backing Directory (shared universe):",
+            memory_dir_layout,
+        )
+        self.widgets["api_settings"]["basic_memory_command"] = QLineEdit()
+        self.widgets["api_settings"]["basic_memory_command"].setPlaceholderText(
+            "Auto-detect bm / basic-memory / uvx basic-memory"
+        )
+        common_layout.addRow(
+            "Basic Memory Command:",
+            self.widgets["api_settings"]["basic_memory_command"],
         )
         self.widgets["api_settings"]["default_max_retries"] = QSpinBox()
         common_layout.addRow(
@@ -271,6 +304,15 @@ class MainWindow(QMainWindow):
         self.widgets["api_settings"]["credentials_file"].editingFinished.connect(
             self._update_credential_status
         )
+
+    def _browse_memory_dir(self):
+        """Opens a directory picker for the optional shared-universe vault."""
+        current = self.widgets["api_settings"]["memory_dir"].text().strip()
+        selected = QFileDialog.getExistingDirectory(
+            self, "Select Basic Memory Backing Directory", current
+        )
+        if selected:
+            self.widgets["api_settings"]["memory_dir"].setText(selected)
 
     def _current_api_config(self) -> dict:
         """Builds a minimal config dict for credential-store lookups from the GUI."""
@@ -487,8 +529,16 @@ class MainWindow(QMainWindow):
         self.widgets["api_settings"]["max_turns"].setValue(
             int(api_settings.get("max_turns") or 8)
         )
-        self.widgets["api_settings"]["enable_scratchpad_tools"].setChecked(
-            bool(api_settings.get("enable_scratchpad_tools", True))
+        enable_mem = api_settings.get(
+            "enable_memory_tools",
+            api_settings.get("enable_scratchpad_tools", True),
+        )
+        self.widgets["api_settings"]["enable_memory_tools"].setChecked(bool(enable_mem))
+        self.widgets["api_settings"]["memory_semantic_search"].setChecked(
+            bool(api_settings.get("memory_semantic_search", True))
+        )
+        self.widgets["api_settings"]["memory_consolidation_interval"].setValue(
+            int(api_settings.get("memory_consolidation_interval", 10))
         )
         self.widgets["api_settings"]["timeout_seconds"].setValue(
             int(api_settings.get("timeout_seconds") or 180)
@@ -497,8 +547,17 @@ class MainWindow(QMainWindow):
         self.widgets["api_settings"]["base_cache_dir"].setText(
             api_settings.get("base_cache_dir", "output/api_cache")
         )
-        self.widgets["api_settings"]["base_scratchpad_dir"].setText(
-            api_settings.get("base_scratchpad_dir", "output/scratchpad")
+        self.widgets["api_settings"]["base_memory_dir"].setText(
+            api_settings.get(
+                "base_memory_dir",
+                api_settings.get("base_scratchpad_dir", "output/memory"),
+            )
+        )
+        self.widgets["api_settings"]["memory_dir"].setText(
+            str(api_settings.get("memory_dir") or "")
+        )
+        self.widgets["api_settings"]["basic_memory_command"].setText(
+            str(api_settings.get("basic_memory_command") or "")
         )
         self.widgets["api_settings"]["default_max_retries"].setValue(
             api_settings.get("default_max_retries", 10)
@@ -576,22 +635,36 @@ class MainWindow(QMainWindow):
         else:
             api_settings.pop("max_tokens", None)
         api_settings["max_turns"] = self.widgets["api_settings"]["max_turns"].value()
-        api_settings["enable_scratchpad_tools"] = self.widgets["api_settings"][
-            "enable_scratchpad_tools"
+        api_settings["enable_memory_tools"] = self.widgets["api_settings"][
+            "enable_memory_tools"
         ].isChecked()
+        api_settings["memory_semantic_search"] = self.widgets["api_settings"][
+            "memory_semantic_search"
+        ].isChecked()
+        api_settings["memory_consolidation_interval"] = self.widgets["api_settings"][
+            "memory_consolidation_interval"
+        ].value()
         api_settings["timeout_seconds"] = self.widgets["api_settings"][
             "timeout_seconds"
         ].value()
-        # Remove legacy nested provider blocks if present
+        # Remove legacy keys if present
         api_settings.pop("llama_cpp", None)
         api_settings.pop("llama.cpp", None)
+        api_settings.pop("enable_scratchpad_tools", None)
+        api_settings.pop("base_scratchpad_dir", None)
 
         api_settings["base_cache_dir"] = self.widgets["api_settings"][
             "base_cache_dir"
         ].text()
-        api_settings["base_scratchpad_dir"] = self.widgets["api_settings"][
-            "base_scratchpad_dir"
+        api_settings["base_memory_dir"] = self.widgets["api_settings"][
+            "base_memory_dir"
         ].text()
+        api_settings["memory_dir"] = (
+            self.widgets["api_settings"]["memory_dir"].text().strip()
+        )
+        api_settings["basic_memory_command"] = (
+            self.widgets["api_settings"]["basic_memory_command"].text().strip()
+        )
         api_settings["default_max_retries"] = self.widgets["api_settings"][
             "default_max_retries"
         ].value()

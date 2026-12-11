@@ -1,32 +1,44 @@
 """
-This file contains the functions for generating fiction content.
+Fiction content generation functions backed by per-book or shared-universe
+Basic Memory knowledge graphs.
 """
+
+from __future__ import annotations
 
 import logging
 import re
+from typing import TYPE_CHECKING, Any
 
-from src.generators.scratchpad import (
-    detect_relevant_entities,
-    load_specific_character_notes,
-    load_specific_location_notes,
-    normalize_location_key,
+from src.llm import call_llm_api
+from src.llm.memory_tools import create_memory_read_tools
+from src.memory.book_memory import (
+    CategorySpec,
+    is_memory_tools_enabled,
+    normalise_location_key,
+    slugify_category,
     title_case_location_name,
 )
-from src.llm import call_llm_api
-from src.llm.tools import create_scratchpad_read_tools
 from src.utils import sanitize_filename
+
+if TYPE_CHECKING:
+    from src.memory.book_memory import BookMemoryStore
 
 FICTION_WRITER_SYSTEM_PROMPT = (
     "You are a celebrated novelist writing a coherent, gripping novel in "
-    "British English. Before writing, you use the available scratchpad tools "
-    "to look up character dossiers, location notes, and prior chapter "
-    "summaries so every chapter stays consistent with the established story, "
-    "personalities, and settings. You follow the user's chapter instructions "
-    "exactly and output only polished chapter prose."
+    "British English. Before writing, you use the available Basic Memory "
+    "tools (bm_search, bm_context, bm_read, bm_list, bm_find) to inspect "
+    "character dossiers, locations, lore, plot threads, and prior chapter "
+    "summaries so every chapter stays consistent with established canon, "
+    "personalities, relationships, and settings. You follow the user's "
+    "chapter instructions exactly and output only polished chapter prose."
 )
 
 
-def generate_overall_story(config, writing_tone=""):
+def generate_overall_story(
+    config: dict[str, Any],
+    writing_tone: str = "",
+    universe_context: str = "",
+) -> str | None:
     """Generates the overall story for a fiction book."""
     logging.info("Generating overall story...")
     main_topic = config.get("generation_params", {}).get(
@@ -36,10 +48,21 @@ def generate_overall_story(config, writing_tone=""):
         "setting", "[No Setting Provided]"
     )
 
+    universe_block = ""
+    if universe_context and universe_context.strip():
+        universe_block = (
+            "\nThis book takes place in an established shared universe. "
+            "Respect its canon, returning characters, locations, and prior "
+            "book events while telling a distinct new story:\n"
+            "--- SHARED UNIVERSE CONTEXT ---\n"
+            f"{universe_context.strip()}\n"
+            "--- END SHARED UNIVERSE CONTEXT ---\n"
+        )
+
     prompt = f"""
 Based on the main topic '{main_topic}', a setting described as:
 "{setting}".
-
+{universe_block}
 Write a detailed overall story of about 2000 words.
 This story will serve as the master plot for the entire book.
 Do not include chapter headings in the output.
@@ -54,22 +77,104 @@ Output in British English.
         if cleaned_story:
             logging.info("Successfully generated overall story.")
             return cleaned_story
-        else:
-            logging.error("Generated overall story was empty after cleaning.")
-            return None
-    else:
-        logging.error("Failed to generate overall story via API.")
+        logging.error("Generated overall story was empty after cleaning.")
         return None
+    logging.error("Failed to generate overall story via API.")
+    return None
+
+
+def generate_universe_taxonomy(
+    config: dict[str, Any], overall_story: str
+) -> list[CategorySpec]:
+    """
+    Asks the LLM to propose 2–5 genre-appropriate universe categories beyond
+    core ``characters`` and ``locations`` based on the master plot and setting.
+    """
+    if not overall_story:
+        return []
+    logging.info("Generating genre-appropriate universe taxonomy categories...")
+    gen_params = config.get("generation_params", {})
+    main_topic = gen_params.get("main_topic", "")
+    setting = gen_params.get("setting", "")
+
+    prompt = f"""
+Based on this fiction premise and master plot:
+- Main Topic: '{main_topic}'
+- Setting: "{setting}"
+
+--- STORY START ---
+{overall_story}
+--- STORY END ---
+
+We already track `characters` and `locations` as core story-bible categories.
+Propose 2 to 5 additional genre-appropriate knowledge-graph categories for this
+story's universe (for example: `organisations`, `operations`, `artefacts`,
+`factions`, `magic-systems`, `technology`, `plot-threads`, `lore`).
+
+Format each category on its own Markdown bullet line strictly as:
+* **folder-slug** (type: singular-type): Short 1-sentence description. [tags: tag1, tag2, tag3]
+
+Output only the Markdown bullet list. Do not add introductory text.
+Output in British English.
+"""
+    response = call_llm_api(prompt, config, cache_prefix="universe_taxonomy")
+    if not response:
+        logging.warning(
+            "Failed to generate universe taxonomy; using core categories only."
+        )
+        return []
+
+    categories: list[CategorySpec] = []
+    seen: set[str] = {"characters", "locations", "books"}
+    pattern = re.compile(
+        r"^[\*\-]\s*\*\*([a-zA-Z0-9_\-\s]+)\*\*\s*"
+        r"(?:\(type:\s*([a-zA-Z0-9_\-\s]+)\))?\s*:\s*(.+)$"
+    )
+    for line in response.splitlines():
+        match = pattern.match(line.strip())
+        if not match:
+            continue
+        folder = slugify_category(match.group(1))
+        if not folder or folder in seen:
+            continue
+        seen.add(folder)
+        raw_type = match.group(2) or folder.rstrip("s") or folder
+        note_type = slugify_category(raw_type)
+        rest = match.group(3).strip()
+        example_tags: tuple[str, ...] = ()
+        tag_match = re.search(r"\[tags:\s*([^\]]+)\]\s*$", rest, re.IGNORECASE)
+        if tag_match:
+            example_tags = tuple(
+                slugify_category(t) for t in tag_match.group(1).split(",") if t.strip()
+            )
+            rest = rest[: tag_match.start()].strip()
+        categories.append(
+            CategorySpec(
+                folder=folder,
+                note_type=note_type,
+                description=rest or f"Universe notes for {folder}.",
+                example_tags=example_tags,
+            )
+        )
+        if len(categories) >= 5:
+            break
+
+    logging.info(
+        "Proposed %d additional universe taxonomy categories: %s",
+        len(categories),
+        ", ".join(c.folder for c in categories) or "none",
+    )
+    return categories
 
 
 def generate_fiction_chapter_outline(
-    config,
-    overall_story,
-    character_context="",
-    location_context="",
-    fiction_chapter_count=20,
-    writing_tone="",
-):
+    config: dict[str, Any],
+    overall_story: str,
+    character_context: str = "",
+    location_context: str = "",
+    fiction_chapter_count: int = 20,
+    writing_tone: str = "",
+) -> list[dict[str, str]] | None:
     """Generates a list of chapter titles and summaries for a fiction book."""
     logging.info("Generating fiction chapter outline (titles and summaries)...")
     prompt = f"""
@@ -84,11 +189,13 @@ And the following characters:
 And the following locations:
 {location_context}
 
-Break down the story into {fiction_chapter_count} chapters. For each chapter, provide a title and a one-paragraph summary.
+Break down the story into {fiction_chapter_count} chapters. For each chapter,
+provide a title and a one-paragraph summary.
 The chapters should logically follow the progression of the story.
 The writing tone for the summaries should be: {writing_tone}.
 
-Format the output as a numbered list of chapters. For each chapter, provide the title and then the summary.
+Format the output as a numbered list of chapters. For each chapter, provide the
+title and then the summary.
 Example:
 1.  **Chapter Title One:** A one-paragraph summary of the first chapter.
 2.  **Chapter Title Two:** A one-paragraph summary of the second chapter.
@@ -99,65 +206,68 @@ Output in British English.
     outline_text = call_llm_api(prompt, config, cache_prefix="fiction_chapter_outline")
 
     if outline_text:
-        chapters = []
-        # Regex to capture chapter number, title, and summary
+        chapters: list[dict[str, str]] = []
         pattern = re.compile(r"^\d+\.\s+\*\*(.*?):\*\*\s*(.*)", re.MULTILINE)
-        matches = pattern.finditer(outline_text)
-        for match in matches:
+        for match in pattern.finditer(outline_text):
             title = match.group(1).strip()
             summary = match.group(2).strip()
             if title and summary:
                 chapters.append({"title": title, "summary": summary})
 
         if chapters:
-            logging.info(f"Successfully generated {len(chapters)} chapter outlines.")
+            logging.info("Successfully generated %d chapter outlines.", len(chapters))
             return chapters
-        else:
-            logging.error(
-                f"Could not parse chapter outline from API response: {outline_text}"
-            )
-            return None
-    else:
-        logging.error("Failed to generate fiction chapter outline via API.")
+        logging.error(
+            "Could not parse chapter outline from API response: %s",
+            outline_text,
+        )
         return None
+    logging.error("Failed to generate fiction chapter outline via API.")
+    return None
 
 
 def generate_fiction_chapter(
-    config,
-    previous_chapters_summary,
-    chapter_title,
-    chapter_summary,
-    character_summary="",
-    location_summary="",
-    writing_tone="",
-    chapter_num=1,
-    scratchpad_dir=None,
-):
+    config: dict[str, Any],
+    previous_chapters_summary: str,
+    chapter_title: str,
+    chapter_summary: str,
+    character_summary: str = "",
+    location_summary: str = "",
+    writing_tone: str = "",
+    chapter_num: int = 1,
+    book_memory: BookMemoryStore | None = None,
+) -> str:
     """
     Generates the content of a single fiction chapter in one pass.
 
-    When ``scratchpad_dir`` is provided and
-    ``api_settings.enable_scratchpad_tools`` is enabled, runs a single
-    agentic Tau harness session equipped with read-only scratchpad
-    ``AgentTool``s so the model can query character dossiers, location notes,
-    and prior chapter summaries on demand before writing. Otherwise, falls
-    back to a single-turn prompt with statically injected character/location
-    context (and, when a scratchpad exists, specific detected entity notes).
+    When ``book_memory`` is provided and ``api_settings.enable_memory_tools``
+    is enabled, runs a single agentic Tau harness session equipped with
+    read-only Basic Memory ``AgentTool``s (``bm_list``, ``bm_find``,
+    ``bm_search``, ``bm_read``, ``bm_context``). Otherwise, falls back to a
+    single-turn cached prompt with statically retrieved context notes.
     """
-    logging.info(f"Generating Chapter {chapter_num}: '{chapter_title}'...")
-    api_settings = config.get("api_settings", {})
-    enable_tools = bool(api_settings.get("enable_scratchpad_tools", True))
+    logging.info("Generating Chapter %d: '%s'...", chapter_num, chapter_title)
+    enable_tools = is_memory_tools_enabled(config)
 
-    if scratchpad_dir is not None and enable_tools:
-        read_tools = create_scratchpad_read_tools(scratchpad_dir)
+    if book_memory is not None and enable_tools:
+        read_tools = create_memory_read_tools(book_memory)
+        taxonomy_text = book_memory.format_taxonomy_for_prompt()
+        other_concepts = book_memory.build_other_concepts_overview()
+        other_block = (
+            f"\n--- Other Universe Concepts ---\n{other_concepts}\n"
+            "--- End Other Universe Concepts ---\n"
+            if other_concepts
+            else ""
+        )
         prompt = f"""
-Write the next chapter of the novel based on the context below.
+Write the next chapter of '{book_memory.book_title}' based on the context below.
 
 --- Summary of Previous Chapters ---
 {previous_chapters_summary}
 --- End Summary of Previous Chapters ---
 
 --- Current Chapter ---
+Chapter Number: {chapter_num}
 Title: {chapter_title}
 Summary: {chapter_summary}
 --- End Current Chapter ---
@@ -169,22 +279,27 @@ Summary: {chapter_summary}
 --- Locations Overview ---
 {location_summary}
 --- End Locations Overview ---
+{other_block}
+--- Universe Categories ---
+{taxonomy_text}
+--- End Universe Categories ---
 
 Writing Tone: {writing_tone}
 
-Before writing, use the available tools (read_character_note,
-read_location_note, read_chapter_summary, list_characters, list_locations,
-list_chapter_summaries) to inspect the detailed notes of the characters,
-locations, and previous chapters most relevant to this chapter, so the
-prose stays consistent with their established personalities, histories,
-and settings.
+Before writing, use the available Basic Memory read tools (`bm_read`,
+`bm_search`, `bm_context`, `bm_find`, `bm_list`) to inspect detailed dossiers,
+linked plot threads, factions/lore, and prior chapter summaries (stored under
+`{book_memory.chapters_folder}/`, or prior books under `books/`) relevant to
+this chapter so the prose stays consistent with established canon, voices,
+relationships, and settings.
 
 Then write the full content of this chapter:
 - The chapter must logically and narratively continue from the previous chapter.
 - Write about 2000 words.
 - Avoid repeating the structure and content of the previous chapter.
 - Output *only* the text content for this chapter as your final message.
-- Do *not* include the main chapter title in the output itself. Start directly with the chapter's content.
+- Do *not* include the main chapter title in the output itself. Start directly
+  with the chapter's content.
 - Format the output using standard Markdown (paragraphs, lists, bold, italics).
 - Write the entire output in British English.
 """
@@ -196,21 +311,16 @@ Then write the full content of this chapter:
             use_cache=False,
         )
     else:
-        character_notes = ""
-        location_notes = ""
-        if scratchpad_dir is not None:
-            detected_chars, detected_locs = detect_relevant_entities(
-                scratchpad_dir, chapter_title, chapter_summary, ""
+        retrieved_notes = ""
+        if book_memory is not None:
+            retrieved_notes = book_memory.retrieve_chapter_context(
+                chapter_title, chapter_summary
             )
             logging.info(
-                f"Chapter {chapter_num} statically detected entities: "
-                f"{len(detected_chars)} characters ({', '.join(detected_chars) or 'None'}), "
-                f"{len(detected_locs)} locations ({', '.join(detected_locs) or 'None'})."
+                "Chapter %d statically retrieved Basic Memory context (%d chars).",
+                chapter_num,
+                len(retrieved_notes),
             )
-            character_notes = load_specific_character_notes(
-                scratchpad_dir, detected_chars
-            )
-            location_notes = load_specific_location_notes(scratchpad_dir, detected_locs)
 
         prompt = f"""
 You are a fiction writer. Your task is to write a single chapter of a book.
@@ -234,22 +344,24 @@ Summary: {chapter_summary}
 {location_summary}
 --- End Locations Overview ---
 
-{character_notes}
-
-{location_notes}
+{retrieved_notes}
 
 Writing Tone: {writing_tone}
 
-Based on all the context provided, write the full content of the current chapter.
+Based on all the context provided, write the full content of the current
+chapter.
 
 Instructions:
 - The chapter must logically and narratively continue from the previous chapter.
-- Ensure characters behave consistently with their personalities, backgrounds, voice, and motivations.
-- Ensure locations and environments are vividly depicted with their specific details and atmosphere.
+- Ensure characters behave consistently with their personalities, backgrounds,
+  voice, and motivations.
+- Ensure locations and environments are vividly depicted with their specific
+  details and atmosphere.
 - Write about 2000 words.
 - Avoid repeating the structure and content of the previous chapter.
 - Output *only* the text content for this chapter.
-- Do *not* include the main chapter title in the output itself. Start directly with the chapter's content.
+- Do *not* include the main chapter title in the output itself. Start directly
+  with the chapter's content.
 - Format the output using standard Markdown (paragraphs, lists, bold, italics).
 - Write the entire output in British English.
 """
@@ -266,10 +378,12 @@ Instructions:
     )
 
 
-def generate_location_list(config, overall_story):
-    """
-    Generates a list of physical locations based on the overall story.
-    """
+def generate_location_list(
+    config: dict[str, Any],
+    overall_story: str,
+    existing_locations_context: str = "",
+) -> list[dict[str, str]] | None:
+    """Generates a deduplicated list of physical locations from the story."""
     logging.info("Attempting to generate location list...")
 
     if not overall_story:
@@ -278,23 +392,35 @@ def generate_location_list(config, overall_story):
         )
         return None
 
+    existing_block = ""
+    if existing_locations_context and existing_locations_context.strip():
+        existing_block = (
+            "\nExisting locations already established in this shared universe "
+            "(reuse their exact canonical names when they appear; add newly "
+            "introduced locations as well):\n"
+            f"{existing_locations_context.strip()}\n"
+        )
+
     prompt = f"""
 Based on the following overall story:
 --- STORY START ---
 {overall_story}
 --- STORY END ---
-
+{existing_block}
 Generate a list of physical locations that appear in this story.
-For each location, provide its name and a brief description of its significance within the story.
+For each location, provide its name and a brief description of its significance
+within the story.
 
 Format the output as a Markdown bulleted list. Each location should be an item.
-Start the item with the location's name in bold, followed by a colon, and then the description.
+Start the item with the location's name in bold, followed by a colon, and then
+the description.
 
 Example:
 *   **Location Name One:** A brief description of this location's role or significance.
 *   **Another Location:** Its description and connection to the story.
 
-Provide *only* the Markdown list of physical locations. Do not add introductory text.
+Provide *only* the Markdown list of physical locations. Do not add introductory
+text.
 Output in British English.
 """
 
@@ -302,7 +428,7 @@ Output in British English.
 
     if location_list_text:
         cleaned_text = location_list_text.strip()
-        locations = []
+        locations: list[dict[str, str]] = []
         for line in cleaned_text.split("\n"):
             line = line.strip()
             match = re.match(r"^\*\s*\*\*(.*?)\*\*:\s*(.*)", line)
@@ -319,42 +445,49 @@ Output in British English.
                     locations.append({"name": name, "description": description})
 
         if locations:
-            deduped_locations = []
-            seen_keys = set()
+            deduped_locations: list[dict[str, str]] = []
+            seen_keys: set[str] = set()
             for loc in locations:
-                k = normalize_location_key(loc["name"])
-                if k and k not in seen_keys:
-                    seen_keys.add(k)
+                key = normalise_location_key(loc["name"])
+                if key and key not in seen_keys:
+                    seen_keys.add(key)
                     canon_name = title_case_location_name(loc["name"])
                     deduped_locations.append(
                         {"name": canon_name, "description": loc["description"]}
                     )
             logging.info(
-                f"Successfully generated and parsed {len(deduped_locations)} locations."
+                "Successfully generated and parsed %d locations.",
+                len(deduped_locations),
             )
             return deduped_locations
-        else:
-            logging.error(
-                f"Could not parse location list from API response. Response:\n{cleaned_text}"
-            )
-            return None
-    else:
-        logging.error("Failed to generate location list via API.")
+        logging.error(
+            "Could not parse location list from API response. Response:\n%s",
+            cleaned_text,
+        )
         return None
+    logging.error("Failed to generate location list via API.")
+    return None
 
 
-def summarize_fiction_chapter(config, chapter_title, chapter_content, writing_tone=""):
-    """Summarizes the content of a fiction chapter."""
-    logging.info(f"Summarizing content for chapter '{chapter_title}'...")
+def summarize_fiction_chapter(
+    config: dict[str, Any],
+    chapter_title: str,
+    chapter_content: str,
+    writing_tone: str = "",
+) -> str | None:
+    """Summarises the content of a fiction chapter."""
+    logging.info("Summarising content for chapter '%s'...", chapter_title)
+    tone_hint = f"\nWriting tone: {writing_tone}" if writing_tone else ""
 
     prompt = f"""
-The following is the full text of a chapter titled '{chapter_title}'.
+The following is the full text of a chapter titled '{chapter_title}'.{tone_hint}
 --- CHAPTER CONTENT START ---
 {chapter_content}
 --- CHAPTER CONTENT END ---
 
-Your task is to summarize this chapter in a short paragraph.
-The summary should capture the key events, character developments, and plot advancements.
+Your task is to summarise this chapter in a short paragraph.
+The summary should capture the key events, character developments, and plot
+advancements.
 
 Output only the summary paragraph. Do not add any introductory text.
 Output in British English.
@@ -366,8 +499,9 @@ Output in British English.
         cleaned_summary = summary.strip()
         if cleaned_summary:
             logging.info(
-                f"Successfully generated summary for chapter '{chapter_title}'."
+                "Successfully generated summary for chapter '%s'.",
+                chapter_title,
             )
             return cleaned_summary
-    logging.error(f"Failed to generate summary for chapter '{chapter_title}'.")
+    logging.error("Failed to generate summary for chapter '%s'.", chapter_title)
     return None

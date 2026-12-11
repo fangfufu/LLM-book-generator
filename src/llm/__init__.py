@@ -17,14 +17,19 @@ from src.llm.provider import (
     get_credential_store,
     verify_provider_connection,
 )
-from src.llm.tools import create_scratchpad_read_tools, create_scratchpad_write_tools
+from src.llm.memory_tools import (
+    create_consolidation_tools,
+    create_memory_read_tools,
+    create_memory_write_tools,
+)
 
 __all__ = [
     "_clean_response_text",
     "build_model_provider",
     "call_llm_api",
-    "create_scratchpad_read_tools",
-    "create_scratchpad_write_tools",
+    "create_consolidation_tools",
+    "create_memory_read_tools",
+    "create_memory_write_tools",
     "get_available_provider_names",
     "get_cache_path",
     "get_configured_model_name",

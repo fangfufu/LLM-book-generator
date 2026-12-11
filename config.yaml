@@ -29,13 +29,17 @@ api_settings:
   thinking_format: qwen-chat-template
   # max_tokens: 16384
   max_turns: 8
-  enable_scratchpad_tools: true
+  enable_memory_tools: true
   timeout_seconds: 180
   default_max_retries: 10
   default_retry_delay_seconds: 5
   terminate_on_api_failure: false
   base_cache_dir: output/api_cache
-  base_scratchpad_dir: output/scratchpad
+  base_memory_dir: output/memory
+  memory_dir: ''
+  basic_memory_command: ''
+  memory_semantic_search: true
+  memory_consolidation_interval: 10
 style_params:
   font_name: Cambria
   font_size: 11.0

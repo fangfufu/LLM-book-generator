@@ -113,7 +113,7 @@ def get_available_provider_names() -> list[str]:
 
 def get_configured_model_name(config: dict) -> str:
     """
-    Resolves the configured model name for cache/scratchpad directory naming.
+    Resolves the configured model name for cache/memory directory naming.
 
     Falls back to the catalog entry's ``default_model`` for built-in providers,
     or ``<provider>_default_model`` otherwise.

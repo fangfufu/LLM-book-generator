@@ -22,10 +22,14 @@ import pytest
 from tau_ai import AssistantDoneEvent, TextDeltaEvent, ThinkingDeltaEvent
 from tau_agent import UserMessage
 
-from src.generators.scratchpad import get_character_dir, init_scratchpad
 from src.llm.api import call_llm_api
+from src.llm.memory_tools import (
+    create_memory_read_tools,
+    create_memory_write_tools,
+)
 from src.llm.provider import build_model_provider, verify_provider_connection
-from src.llm.tools import create_scratchpad_read_tools, create_scratchpad_write_tools
+from src.memory.backend import BasicMemoryMcpSession
+from src.memory.book_memory import BookMemoryStore
 
 BASE_URL = os.environ.get("LLM_BOOK_TEST_BASE_URL", "http://localhost:11434/v1")
 MODEL = os.environ.get("LLM_BOOK_TEST_MODEL", "qwen4:Q8")
@@ -115,63 +119,74 @@ class TestTauLiveIntegration(unittest.TestCase):
             asyncio.run(provider.aclose())
 
     def test_live_multi_turn_tool_execution(self):
-        """A live AgentHarness run must execute scratchpad read/write tools."""
-        scratchpad_dir = self.temp_dir / "scratchpad"
-        init_scratchpad(
-            scratchpad_dir,
-            [{"name": "Elena Vance", "description": "Undercover field agent."}],
-            [{"name": "Whitehall Bunker", "description": "Secret command center."}],
-        )
+        """A live AgentHarness run must execute Basic Memory bm_* tools."""
+        vault_dir = self.temp_dir / "memory_vault"
+        with BasicMemoryMcpSession(
+            vault_dir, semantic_search=False, book_slug="live_test_book"
+        ) as session:
+            store = BookMemoryStore(
+                session,
+                book_slug="live_test_book",
+                book_title="Live Integration Novel",
+            )
+            store.initialise_book_memory(
+                [
+                    {
+                        "name": "Elena Vance",
+                        "description": "Undercover field agent.",
+                    }
+                ],
+                [
+                    {
+                        "name": "Whitehall Bunker",
+                        "description": "Secret command centre.",
+                    }
+                ],
+            )
 
-        read_tools = create_scratchpad_read_tools(scratchpad_dir)
-        write_tools, stats = create_scratchpad_write_tools(
-            scratchpad_dir, chapter_num=1
-        )
+            read_tools = create_memory_read_tools(store)
+            write_tools, stats = create_memory_write_tools(store, chapter_num=1)
 
-        config = _live_config(self.temp_dir)
-        prompt = (
-            "You are updating a novel's continuity scratchpad after Chapter 1.\n\n"
-            "Chapter 1 summary: Elena Vance is briefed at the Whitehall Bunker and "
-            "given her first mission.\n\n"
-            "Do the following, in order:\n"
-            "1. Call the list_characters tool.\n"
-            "2. Call the upsert_character_note tool for Elena Vance with an updated "
-            "summary and a development_note mentioning the Whitehall Bunker briefing "
-            "in Chapter 1.\n"
-            "3. Call the upsert_location_note tool for the Whitehall Bunker with an "
-            "updated summary and a development_note about hosting the briefing in "
-            "Chapter 1.\n"
-            "4. Finish with a single short sentence confirming the updates."
-        )
-        response = call_llm_api(
-            prompt,
-            config,
-            system_prompt=(
-                "You are a meticulous continuity editor. You must use the provided "
-                "tools to persist every update."
-            ),
-            tools=read_tools + write_tools,
-            max_turns=8,
-            use_cache=False,
-        )
+            config = _live_config(self.temp_dir)
+            prompt = (
+                "You are updating a novel's Basic Memory knowledge graph after "
+                "Chapter 1.\n\n"
+                "Chapter 1 summary: Elena Vance is briefed at the Whitehall "
+                "Bunker and given her first mission.\n\n"
+                "Do the following, in order:\n"
+                "1. Call bm_list on 'characters'.\n"
+                "2. Call bm_edit on 'characters/Elena Vance.md' (command "
+                "'insert_after_section', section 'Observations') to add an "
+                "observation mentioning the Whitehall Bunker briefing in "
+                "Chapter 1.\n"
+                "3. Call bm_edit on 'locations/Whitehall Bunker.md' (command "
+                "'insert_after_section', section 'Observations') to record "
+                "hosting Elena's briefing in Chapter 1.\n"
+                "4. Finish with a single short sentence confirming the updates."
+            )
+            response = call_llm_api(
+                prompt,
+                config,
+                system_prompt=(
+                    "You are a meticulous continuity editor. You must use the "
+                    "provided Basic Memory tools to persist every update."
+                ),
+                tools=read_tools + write_tools,
+                max_turns=8,
+                use_cache=False,
+            )
 
-        self.assertTrue(response, "Live agentic run returned no response.")
-        self.assertGreater(
-            stats["character_updates"] + stats["location_updates"],
-            0,
-            "The live model did not call any scratchpad write tools.",
-        )
+            self.assertTrue(response, "Live agentic run returned no response.")
+            self.assertGreater(
+                stats["writes"] + stats["edits"],
+                0,
+                "The live model did not call any Basic Memory write tools.",
+            )
 
-        elena_note = (get_character_dir(scratchpad_dir) / "Elena_Vance.md").read_text(
-            encoding="utf-8"
-        )
-        if stats["character_updates"] > 0:
-            self.assertIn("Chapter 1:", elena_note)
-        if stats["location_updates"] > 0:
-            bunker_note = (
-                scratchpad_dir / "location" / "Whitehall_Bunker.md"
-            ).read_text(encoding="utf-8")
-            self.assertIn("Chapter 1:", bunker_note)
+            elena_note = (vault_dir / "characters" / "Elena Vance.md").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("Chapter 1", elena_note)
 
 
 if __name__ == "__main__":
