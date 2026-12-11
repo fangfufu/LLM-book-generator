@@ -1,202 +1,86 @@
-# Configuration (`config.yaml`)
+# Configuration Guide
 
-The behaviour of AI Book Weaver is primarily controlled by the `config.yaml`
-file. Below is an overview of its main sections and common options.
+All generation, API, Basic Memory, styling, and diagnostic settings live in
+[config.yaml](config.yaml) and are validated on startup by
+[src/config.py](src/config.py) (`load_config` /
+`normalise_and_validate_config`). Note that there is no static fiction toggle:
+domain, narrative/technical voice, chapter layout (`continuous` vs `sectioned`),
+and copyright posture are inferred dynamically by the agents from `main_topic`
+and `book_instructions`.
 
-- **`api_settings`**: Configures the LLM provider (via the Tau framework),
-  credentials, agentic behaviour, and caching.
+## 1. Top-Level & Generation Parameters (`generation_params`)
 
-  - `provider`: The model provider to use. Local OpenAI-compatible servers use
-    `"llama_cpp"` (default), `"ollama"`, or `"openai_compatible"`. Any of the
-    28+ built-in Tau catalog providers can also be used (e.g. `"openai"`,
-    `"anthropic"`, `"google"`, `"deepseek"`, `"openrouter"`, `"huggingface"`,
-    `"mistral"`, `"groq"`, ...).
-  - `model`: Model identifier, e.g. `"qwen4:Q8"` for a local llama.cpp server.
-    For catalog providers this may be any model ID (unknown IDs are accepted and
-    passed through).
-  - `credentials_file`: Path to the project credentials JSON file (default:
-    `"tau_credentials.json"`). Relative paths resolve against the project root.
-    Copy `tau_credentials.example.json` to this file and fill in the keys for
-    the cloud providers you want to use. API keys are never stored in
-    `config.yaml`, and `~/.tau/` is never read implicitly.
-  - `base_url`: Base URL of the OpenAI-compatible server. Required for local
-    providers (default: `http://localhost:11434/v1`); bare host URLs such as
-    `http://localhost:11434` automatically get `/v1` appended. Optional for
-    catalog providers (their catalog default is used unless overridden).
-  - `thinking_level`: Reasoning effort for thinking-capable models: `""` or
-    `"off"` disables thinking; otherwise one of `"minimal"`, `"low"`,
-    `"medium"`, `"high"`, `"xhigh"`.
-  - `thinking_format`: How thinking is signalled to the provider. Use
-    `"qwen-chat-template"` for llama.cpp-served Qwen models (sends
-    `chat_template_kwargs: {"enable_thinking": true, "preserve_thinking": true}`);
-    `"openai"` (default) is suitable for most providers. Other supported
-    formats: `"qwen"`, `"deepseek"`, `"zai"`, `"openrouter"`, `"together"`.
-  - `max_tokens`: (Optional) Maximum response tokens. Omit (or set `0`) to use
-    the provider default.
-  - `max_turns`: Maximum number of agent turns for agentic (tool-using) runs
-    (default: `8`).
-  - `enable_memory_tools`: (Boolean, default: `true`) Equips fiction chapter
-    generation and post-chapter continuity updates with curated Basic Memory
-    `AgentTool`s (`bm_list`, `bm_find`, `bm_search`, `bm_read`, `bm_context`,
-    plus `bm_write`, `bm_edit`, and `merge_memory_notes` during updates). Legacy
-    `enable_scratchpad_tools` is accepted with a deprecation warning.
-  - `timeout_seconds`: Request timeout in seconds (default: `180`).
-  - `base_cache_dir`: Path for API call caching (default: `"output/api_cache"`).
-  - `base_memory_dir`: Root directory for automatic per-book Basic Memory vaults
-    (`<base_memory_dir>/<model_slug>/<topic_slug>/`, default:
-    `"output/memory"`). Legacy `base_scratchpad_dir` is accepted with a
-    deprecation warning.
-  - `memory_dir`: (Optional, default: `""`) Explicit Basic Memory backing
-    directory overriding `<base_memory_dir>/<model_slug>/<topic_slug>/`. Set
-    this to the same folder across multiple books (or pass `--memory-dir` on the
-    CLI) so sequels and companion novels share one evolving universe vault while
-    keeping per-book outlines and checkpoints isolated under
-    `books/<book_slug>/`.
-  - `basic_memory_command`: (Optional, default: `""`) Command used to run Basic
-    Memory (`>= 1.0`). When empty, auto-detects `bm` or `basic-memory` on
-    `PATH`, falling back to `uvx basic-memory`.
-  - `memory_semantic_search`: (Boolean, default: `true`) Enables hybrid vector
-    and SQLite FTS5 search in Basic Memory (powering semantic retrieval and the
-    Create Gate duplicate check), falling back gracefully to FTS5 offline.
-  - `memory_consolidation_interval`: (Integer, default: `10`) Runs a lightweight
-    near-duplicate consolidation pass every N chapters and at book completion.
-    Set `0` to disable periodic consolidation.
-  - `default_max_retries`, `default_retry_delay_seconds`: Global retry defaults
-    for API calls.
-  - `terminate_on_api_failure`: (Boolean, default: `false`) Exit the program
-    instead of continuing after all retries are exhausted.
+| Key                        | Type / Default                      | Behaviour                                                                                                            |
+| -------------------------- | ----------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `output_dir`               | string / `"output/generated_books"` | Base directory for `.docx`, `_Marketing.docx`, `.md`, and `_Summary.md`.                                             |
+| `author_name`              | string / `""`                       | Pen/author name. Auto-generated when blank.                                                                          |
+| `author_gender`            | string / `""`                       | Used to tailor "About the Author" prose (`male`, `female`, `other`). Inferred when blank.                            |
+| `main_topic`               | string / `""`                       | Core premise or subject. If blank with one in-progress book in `memory_dir`, auto-resumes; otherwise auto-generated. |
+| `book_instructions`        | string / `""`                       | Freeform guidance for genre, audience, formatting, Parts, or shared-universe role (for example prequel/sequel).      |
+| `book_title`               | string / `""`                       | Fixed title constraint. Blank lets the Architect choose the title.                                                   |
+| `book_subtitle`            | string / `""`                       | Fixed subtitle constraint. Blank lets Stage 3A choose the subtitle.                                                  |
+| `setting`                  | string / `""`                       | World, era, or disciplinary context. Blank lets the Architect determine it.                                          |
+| `writing_tone`             | string / `""`                       | Prose style/register. Blank lets the Architect tailor the tone.                                                      |
+| `random_topic_seed`        | string / `""`                       | Optional keyword biasing auto-topic generation when `main_topic` is blank.                                           |
+| `target_chapters`          | int >= 0 / `0`                      | Soft chapter target (`0` lets the Editorial Director pace open-endedly).                                             |
+| `max_chapters`             | int >= 1 / `60`                     | Hard safety ceiling (`effective_max_chapters = max(target_chapters, max_chapters)`).                                 |
+| `target_words_per_chapter` | int >= 0 / `2000`                   | Soft per-chapter word budget (`0` lets the agent pace freely).                                                       |
+| `max_revision_rounds`      | int >= 0 / `3`                      | Maximum Critic-driven revision passes per chapter (`0` skips Critique).                                              |
 
-  > Note: sampling parameters such as temperature, context window, and token
-  > limits are configured server-side on `llama-server`, not in this file.
+### Tri-State Matter Controls (`front_matter` & `back_matter`)
 
-- **`generation_params`**: Controls the content and structure of the book.
+Every toggle accepts `"auto"` (agent decides in Stage 3A), `true` (always
+include; also accepts `"include"`/`"yes"`), or `false` (always exclude; also
+accepts `"exclude"`/`"no"`).
 
-  - `main_topic`: (Optional) If empty, a random topic is generated.
-  - `random_topic_seed`: (Optional) Seed for random topic generation.
-  - `setting`: (Optional) Book's setting. Auto-generated if empty.
-  - `author_name`: (Optional) Auto-generated if empty.
-  - `author_gender`: (Optional) `male`, `female`, `other`. Determined or
-    randomized if empty.
-  - `writing_tone`: (Optional) E.g., `"academic, informative, yet engaging"`.
-    Auto-generated if empty.
-  - `book_title`: (Optional) Auto-generated if empty.
-  - `book_subtitle`: (Optional) Auto-generated if empty.
-  - `length_modifier`: (Optional) Adverb like `"very"`, `"moderately"` to
-    influence summary/outline length.
-  - `num_chapters_fallback`: Default number of chapters if outline generation
-    fails.
-  - `generate_character_list`: (Optional, boolean) `true` to force, `false` to
-    disable. If unset, generated for fiction.
-  - `generate_foreword`: (Optional, boolean, default: `true`).
-  - `generate_acknowledgements`: (Optional, boolean, default: `true`).
-  - `generate_appendix`: (Optional, boolean, default: `true`).
-  - `include_about_author_in_main_book`: (Optional, boolean, default: `true`).
+- `front_matter`: `table_of_contents`, `dedication`, `foreword`, `preface`,
+  `acknowledgements`. (Title page and copyright notice are always included, with
+  `copyright_mode` chosen between `fiction`, `non_fiction`, and `hybrid`.)
+- `back_matter`: `appendix`, `glossary`, `bibliography`, `about_the_author`.
+  When `about_the_author` is `false`, the biography is omitted from the main
+  `.docx` and `.md` while still generated for `_Marketing.docx`.
 
-- **`style_params`**: Defines the appearance of the output DOCX.
+### Deprecated Legacy Keys
 
-  - `font_name`: Default `"Times New Roman"`.
-  - `font_size`: Default `12` (points).
-  - `page_size_preset`: `"6x9"` (inches) or `"A4"`.
-  - `margins_mm`: `top`, `bottom`, `left` (outside), `right` (inside), `gutter`.
-  - `inline_math_height_multiplier`: For scaling inline math images (default:
-    `1.05`).
-  - `display_math_height_inches`: Default height for display math images
-    (default: `0.375`).
-  - `inline_math_vertical_offset_half_points`: Fine-tunes vertical alignment of
-    inline math (default: `-4`).
+Legacy keys from earlier single-mode schemas (`is_fiction`,
+`fiction_chapter_count`, `generate_character_list`, `length_modifier`,
+`num_chapter_fallback`, `num_chapters_fallback`,
+`num_sections_per_chapter_fallback`, `generate_foreword`,
+`generate_acknowledgements`, `generate_appendix`,
+`include_about_author_in_main_book`, `api_settings.enable_memory_tools`,
+`api_settings.enable_scratchpad_tools`, `api_settings.base_scratchpad_dir`,
+`api_settings.llama_cpp`) emit startup warnings and are ignored.
 
-- **`output_dir`**: Directory for the generated book files (default:
-  `"output"`).
+## 2. API, Agent & Memory Settings (`api_settings`)
 
-- **`debug_options`**:
+| Key                             | Type / Default                       | Behaviour                                                                                                              |
+| ------------------------------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| `provider`                      | string / `"llama_cpp"`               | Tau provider (`llama_cpp`, `ollama`, `lmstudio`, `vllm`, `openai`, `anthropic`, `google`, `openrouter`, `groq`, etc.). |
+| `model`                         | string / `"qwen4:Q8"`                | Model identifier passed to the selected provider.                                                                      |
+| `credentials_file`              | string / `"tau_credentials.json"`    | Tau `FileCredentialStore` path managed via CLI or GUI **Save Key**.                                                    |
+| `base_url`                      | string / `http://localhost:11434/v1` | OpenAI-compatible base URL for local servers (loopback hosts bypass system HTTP proxies).                              |
+| `thinking_level`                | string / `"low"`                     | Reasoning effort (`none`, `low`, `medium`, `high`).                                                                    |
+| `thinking_format`               | string / `"qwen-chat-template"`      | Extra template parameters (`qwen-chat-template`, `deepseek`, etc.).                                                    |
+| `max_turns`                     | int >= 0 / `0`                       | Agent loop turn cap (`0` disables artificial cap; duplicate-call loop guard still protects against stalls).            |
+| `context_window`                | int >= 0 / `0`                       | Context budget in tokens (`0` probes `/v1/models` and Tau's catalogue dynamically, falling back to `32768`).           |
+| `max_tokens`                    | int / omitted                        | Optional per-call output token cap.                                                                                    |
+| `timeout_seconds`               | number / `180`                       | HTTP request timeout per call.                                                                                         |
+| `default_max_retries`           | int / `10`                           | Retry count with backoff on transient failures.                                                                        |
+| `default_retry_delay_seconds`   | number / `5`                         | Base delay between retries.                                                                                            |
+| `terminate_on_api_failure`      | bool / `false`                       | Abort generation when an API call exhausts retries instead of continuing.                                              |
+| `base_cache_dir`                | string / `"output/api_cache"`        | Cache directory and per-run `equation_images/` scratch workspace.                                                      |
+| `base_memory_dir`               | string / `"output/memory"`           | Root directory for automatic per-book vaults and shared FastEmbed cache.                                               |
+| `memory_dir`                    | string / `""`                        | Explicit Basic Memory vault path to reuse across shared-universe books (overridden by `--memory-dir`).                 |
+| `basic_memory_command`          | string / `""`                        | Custom Basic Memory executable override (defaults to `basic-memory` or `uvx basic-memory`).                            |
+| `memory_semantic_search`        | bool / `true`                        | Enables hybrid semantic + lexical search and deduplication via FastEmbed.                                              |
+| `memory_consolidation_interval` | int >= 0 / `10`                      | Chapters between Layer 3 duplicate consolidation passes (`0` disables scheduled passes).                               |
 
-  - `verbose_debug`: `true` or `false`. Enables detailed LLM call logging and
-    streams thinking/response deltas to the console.
-  - `save_intermediate_html`: `true` to save the HTML output from Markdown
-    conversion (useful for debugging formatting issues).
-  - `log_output_path`: (Optional) Path for saving file logs (e.g.,
-    `"output/logs/book.log"`).
+## 3. Styling & Diagnostics (`style_params`, `debug_options`)
 
-**Example `config.yaml` Snippet (local llama.cpp with Qwen thinking):**
-
-```yaml
-api_settings:
-  provider: llama_cpp
-  model: qwen4:Q8
-  credentials_file: tau_credentials.json
-  base_url: http://localhost:11434/v1
-  thinking_level: low
-  thinking_format: qwen-chat-template
-  # max_tokens: 16384
-  max_turns: 8
-  enable_memory_tools: true
-  timeout_seconds: 180
-  default_max_retries: 10
-  default_retry_delay_seconds: 5
-  terminate_on_api_failure: false
-  base_cache_dir: output/api_cache   # Cache stored here
-  base_memory_dir: output/memory     # Automatic per-book vaults live here
-  memory_dir: ''                     # Optional shared-universe backing dir
-  basic_memory_command: ''           # Auto-detect bm / basic-memory / uvx
-  memory_semantic_search: true
-  memory_consolidation_interval: 10
-
-generation_params:
-  # main_topic: "The Secret Life of Urban Foxes" # Leave empty to auto-generate
-  # author_name: "Willow Whisperwind" # Leave empty to auto-generate
-  length_modifier: concise
-  generate_character_list: true # Example for a fictional book
-
-style_params:
-  font_name: Garamond
-  font_size: 11.5
-  page_size_preset: 6x9
-  margins_mm:
-    top: 19
-    bottom: 25
-    left: 13  # Outside margin
-    right: 19 # Inside margin (for binding)
-    gutter: 6 # Space for binding
-
-output_dir: my_books   # Output files will go here
-
-debug_options:
-  verbose_debug: true
-  save_intermediate_html: true
-  log_output_path: output/logs/book.log
-```
-
-**Example (cloud provider via Tau catalog):**
-
-```yaml
-api_settings:
-  provider: anthropic
-  model: claude-sonnet-4-6
-  credentials_file: tau_credentials.json
-  thinking_level: medium
-```
-
-Store the matching API key in `tau_credentials.json`:
-
-```json
-{
-  "anthropic": "sk-ant-your-key"
-}
-```
-
-## Shared-Universe Multi-Book Usage
-
-By default (`memory_dir: ''`), each fiction book receives an isolated Basic
-Memory vault at `<base_memory_dir>/<model_slug>/<topic_slug>/`. To generate
-sequels or companion books inside one evolving universe:
-
-1. Point `api_settings.memory_dir` to a shared directory (or pass
-   `--memory-dir /path/to/universe` on the CLI, or select it with **Browse...**
-   in the GUI).
-2. Run Book 1, then change `generation_params.main_topic` (and optionally
-   `book_title` / `setting`) for Book 2 while keeping `memory_dir` unchanged.
-3. Book 2 inherits `taxonomy.md`, `characters/`, `locations/`, genre folders,
-   and Book 1's synopsis (`books/<book_1_slug>/book.md`), while storing its own
-   outline, chapter summaries, and resumption checkpoints separately under
-   `books/<book_2_slug>/`. API prompt caches remain isolated per topic under
-   `base_cache_dir`.
+- **`style_params`**: `font_name`, `font_size`, `page_size_preset` (`6x9`,
+  `5.5x8.5`, `8.5x11`, `a4`), `margins_mm` (`top`, `bottom`, `right`, `left`,
+  `gutter`), `inline_math_height_multiplier`, `display_math_height_inches`,
+  `inline_math_vertical_offset_half_points`.
+- **`debug_options`**: `verbose_debug` (streams `[Thinking]` / `[Response]` in
+  console), `save_intermediate_html` (writes debug HTML alongside `.docx`),
+  `log_output_path`.
