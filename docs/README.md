@@ -10,13 +10,13 @@ For installation instructions and quick-start commands, see the project
 
 ## Documentation Map
 
-| Guide                                                       | What It Covers                                                                                                            |
-| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| [System Architecture](architecture.md)                      | Layered architecture, module dependency graph, CLI vs. GUI execution, and on-disk workspace layout.                       |
-| [Book Generation Control Flow](book-generation-flow.md)     | End-to-end orchestration, metadata bootstrap, fiction and non-fiction pipelines, resumption, and error handling.          |
-| [LLM, Tau Agent & Scratchpad](llm-and-agent-layer.md)       | Tau provider resolution, credentials, SHA-256 prompt caching, streaming, scratchpad tools, and entity deduplication.      |
-| [Document Processing & DOCX Pipeline](document-pipeline.md) | Markdown cleaning, HTML AST parsing, Matplotlib LaTeX math rendering, Word section layout, and output artefacts.          |
-| [Testing & Development](testing-and-development.md)         | Offline unit tests with `FakeProvider`, opt-in live integration tests, `prek` quality hooks, and contributor conventions. |
+| Guide                                                       | What It Covers                                                                                                                              |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| [System Architecture](architecture.md)                      | Layered architecture, module dependency graph, CLI vs. GUI execution, and on-disk workspace layout.                                         |
+| [Book Generation Control Flow](book-generation-flow.md)     | End-to-end orchestration, metadata bootstrap, fiction and non-fiction pipelines, resumption, and error handling.                            |
+| [LLM, Tau Agent & Basic Memory](llm-and-agent-layer.md)     | Tau provider resolution, credentials, SHA-256 prompt caching, streaming, Basic Memory MCP tools, autocategorisation, and entity resolution. |
+| [Document Processing & DOCX Pipeline](document-pipeline.md) | Markdown cleaning, HTML AST parsing, Matplotlib LaTeX math rendering, Word section layout, and output artefacts.                            |
+| [Testing & Development](testing-and-development.md)         | Offline unit tests with `FakeProvider`, opt-in live integration tests, `prek` quality hooks, and contributor conventions.                   |
 
 ## End-to-End Pipeline Snapshot
 
@@ -34,8 +34,8 @@ flowchart LR
     orch --> gen["Content Generators\n(common, fiction, non_fiction)"]
     gen <--> llm["LLM & Tau Harness\n(src/llm/)"]
     llm <--> cache[("SHA-256 API Cache\noutput/api_cache/")]
-    gen <--> pad[("Continuity Scratchpad\noutput/scratchpad/")]
-    llm -. "AgentTool calls\n(fiction mode)" .-> pad
+    gen <--> mem[("Basic Memory Vault\noutput/memory/ or memory_dir")]
+    llm -. "MCP AgentTool calls\n(fiction mode)" .-> mem
 
     gen --> proc["Markdown -> HTML\n(src/processor/)"]
     proc --> emit["DOCX Emitter\n(src/emitter/)"]
@@ -50,18 +50,19 @@ flowchart LR
 
 | Path                              | Role                                                                                              | Deep Dive                                          |
 | --------------------------------- | ------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
-| `main.py`                         | CLI parser (`--cli`, `--config`), Matplotlib LaTeX setup, GUI launcher.                           | [architecture.md](architecture.md)                 |
+| `main.py`                         | CLI parser (`--cli`, `--config`, `--memory-dir`), Matplotlib LaTeX setup, GUI launcher.           | [architecture.md](architecture.md)                 |
 | `gui.py`                          | PySide6 configuration editor, credential panel, threaded runner, live log view.                   | [architecture.md](architecture.md)                 |
 | `src/config.py`                   | YAML configuration loader (`load_config`, `get_config_path`).                                     | [architecture.md](architecture.md)                 |
 | `src/constants.py`                | Default writing tone and math-sizing constants.                                                   | [document-pipeline.md](document-pipeline.md)       |
 | `src/orchestrator.py`             | Master pipeline coordinator; dispatches fiction and non-fiction flows.                            | [book-generation-flow.md](book-generation-flow.md) |
 | `src/generators/common.py`        | Metadata auto-generation, genre classification, front/back matter, blurb, summaries.              | [book-generation-flow.md](book-generation-flow.md) |
-| `src/generators/fiction.py`       | Master plot, location list, fiction outline, single-pass agentic chapters, chapter summarisation. | [book-generation-flow.md](book-generation-flow.md) |
+| `src/generators/fiction.py`       | Master plot, taxonomy, locations, outline, single-pass agentic chapters, summarisation.           | [book-generation-flow.md](book-generation-flow.md) |
 | `src/generators/non_fiction.py`   | Non-fiction outline, cross-chapter section titles, and section prose.                             | [book-generation-flow.md](book-generation-flow.md) |
-| `src/generators/scratchpad.py`    | Character/location Markdown dossiers, chapter checkpoints, deduplication, continuity updates.     | [llm-and-agent-layer.md](llm-and-agent-layer.md)   |
+| `src/memory/backend.py`           | Isolated Basic Memory MCP `stdio` session, `VaultLock`, and offline `FakeMemoryBackend`.          | [llm-and-agent-layer.md](llm-and-agent-layer.md)   |
+| `src/memory/book_memory.py`       | Universe/book store, `taxonomy.md`, checkpoints, 3-layer entity resolution, consolidation.        | [llm-and-agent-layer.md](llm-and-agent-layer.md)   |
 | `src/llm/provider.py`             | Tau catalogue and local OpenAI-compatible provider factory, credentials, reachability checks.     | [llm-and-agent-layer.md](llm-and-agent-layer.md)   |
 | `src/llm/api.py`                  | `call_llm_api`, SHA-256 prompt cache, retry loop, `AgentHarness` streaming, token cleanup.        | [llm-and-agent-layer.md](llm-and-agent-layer.md)   |
-| `src/llm/tools.py`                | Read-only and read-write `AgentTool` factories scoped to the scratchpad directory.                | [llm-and-agent-layer.md](llm-and-agent-layer.md)   |
+| `src/llm/memory_tools.py`         | MCP-to-Tau `AgentTool` bridge with schema normalisation, Create Gate, and `merge_memory_notes`.   | [llm-and-agent-layer.md](llm-and-agent-layer.md)   |
 | `src/processor/html_processor.py` | Markdown normalisation, `pymdownx` HTML conversion, debug HTML dump, `lxml` tree pruning.         | [document-pipeline.md](document-pipeline.md)       |
 | `src/emitter/docx_emitter.py`     | HTML AST to `python-docx` converter, 5-section book assembly, marketing DOCX assembly.            | [document-pipeline.md](document-pipeline.md)       |
 | `src/utils.py`                    | Filename sanitisation (`sanitize_filename`) and LaTeX-to-PNG rendering (`render_latex_to_image`). | [document-pipeline.md](document-pipeline.md)       |

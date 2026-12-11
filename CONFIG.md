@@ -1,6 +1,6 @@
 # Configuration (`config.yaml`)
 
-The behavior of AI Book Weaver is primarily controlled by the `config.yaml`
+The behaviour of AI Book Weaver is primarily controlled by the `config.yaml`
 file. Below is an overview of its main sections and common options.
 
 - **`api_settings`**: Configures the LLM provider (via the Tau framework),
@@ -35,15 +35,32 @@ file. Below is an overview of its main sections and common options.
     the provider default.
   - `max_turns`: Maximum number of agent turns for agentic (tool-using) runs
     (default: `8`).
-  - `enable_scratchpad_tools`: (Boolean, default: `true`) Equips fiction chapter
-    generation and post-chapter scratchpad updates with scratchpad `AgentTool`s
-    (reading character/location notes and prior chapter summaries, and writing
-    continuity updates via validated tool calls).
+  - `enable_memory_tools`: (Boolean, default: `true`) Equips fiction chapter
+    generation and post-chapter continuity updates with curated Basic Memory
+    `AgentTool`s (`bm_list`, `bm_find`, `bm_search`, `bm_read`, `bm_context`,
+    plus `bm_write`, `bm_edit`, and `merge_memory_notes` during updates). Legacy
+    `enable_scratchpad_tools` is accepted with a deprecation warning.
   - `timeout_seconds`: Request timeout in seconds (default: `180`).
   - `base_cache_dir`: Path for API call caching (default: `"output/api_cache"`).
-  - `base_scratchpad_dir`: Path for the scratchpad storing characters,
-    locations, single-pass chapter drafts, and summaries (default:
-    `"output/scratchpad"`).
+  - `base_memory_dir`: Root directory for automatic per-book Basic Memory vaults
+    (`<base_memory_dir>/<model_slug>/<topic_slug>/`, default:
+    `"output/memory"`). Legacy `base_scratchpad_dir` is accepted with a
+    deprecation warning.
+  - `memory_dir`: (Optional, default: `""`) Explicit Basic Memory backing
+    directory overriding `<base_memory_dir>/<model_slug>/<topic_slug>/`. Set
+    this to the same folder across multiple books (or pass `--memory-dir` on the
+    CLI) so sequels and companion novels share one evolving universe vault while
+    keeping per-book outlines and checkpoints isolated under
+    `books/<book_slug>/`.
+  - `basic_memory_command`: (Optional, default: `""`) Command used to run Basic
+    Memory (`>= 1.0`). When empty, auto-detects `bm` or `basic-memory` on
+    `PATH`, falling back to `uvx basic-memory`.
+  - `memory_semantic_search`: (Boolean, default: `true`) Enables hybrid vector
+    and SQLite FTS5 search in Basic Memory (powering semantic retrieval and the
+    Create Gate duplicate check), falling back gracefully to FTS5 offline.
+  - `memory_consolidation_interval`: (Integer, default: `10`) Runs a lightweight
+    near-duplicate consolidation pass every N chapters and at book completion.
+    Set `0` to disable periodic consolidation.
   - `default_max_retries`, `default_retry_delay_seconds`: Global retry defaults
     for API calls.
   - `terminate_on_api_failure`: (Boolean, default: `false`) Exit the program
@@ -112,13 +129,17 @@ api_settings:
   thinking_format: qwen-chat-template
   # max_tokens: 16384
   max_turns: 8
-  enable_scratchpad_tools: true
+  enable_memory_tools: true
   timeout_seconds: 180
   default_max_retries: 10
   default_retry_delay_seconds: 5
   terminate_on_api_failure: false
   base_cache_dir: output/api_cache   # Cache stored here
-  base_scratchpad_dir: output/scratchpad   # Scratchpad stored here
+  base_memory_dir: output/memory     # Automatic per-book vaults live here
+  memory_dir: ''                     # Optional shared-universe backing dir
+  basic_memory_command: ''           # Auto-detect bm / basic-memory / uvx
+  memory_semantic_search: true
+  memory_consolidation_interval: 10
 
 generation_params:
   # main_topic: "The Secret Life of Urban Foxes" # Leave empty to auto-generate
@@ -162,3 +183,20 @@ Store the matching API key in `tau_credentials.json`:
   "anthropic": "sk-ant-your-key"
 }
 ```
+
+## Shared-Universe Multi-Book Usage
+
+By default (`memory_dir: ''`), each fiction book receives an isolated Basic
+Memory vault at `<base_memory_dir>/<model_slug>/<topic_slug>/`. To generate
+sequels or companion books inside one evolving universe:
+
+1. Point `api_settings.memory_dir` to a shared directory (or pass
+   `--memory-dir /path/to/universe` on the CLI, or select it with **Browse...**
+   in the GUI).
+2. Run Book 1, then change `generation_params.main_topic` (and optionally
+   `book_title` / `setting`) for Book 2 while keeping `memory_dir` unchanged.
+3. Book 2 inherits `taxonomy.md`, `characters/`, `locations/`, genre folders,
+   and Book 1's synopsis (`books/<book_1_slug>/book.md`), while storing its own
+   outline, chapter summaries, and resumption checkpoints separately under
+   `books/<book_2_slug>/`. API prompt caches remain isolated per topic under
+   `base_cache_dir`.

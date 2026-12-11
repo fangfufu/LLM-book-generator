@@ -10,22 +10,23 @@ back matter, and even marketing materials.
 ## Features
 
 - **Tau Agent Framework:** Agentic single-pass fiction chapter generation with
-  custom scratchpad tools, powered by `tau-ai`.
+  Basic Memory MCP tools, powered by `tau-ai`.
 - **Multi-Provider Support:** Local llama.cpp / Ollama servers plus 28+ cloud
   providers (OpenAI, Anthropic, Google, DeepSeek, OpenRouter, Hugging Face,
-  Mistral, Groq, ...) via Tau's built-in provider catalog.
+  Mistral, Groq, ...) via Tau's built-in provider catalogue.
 - **Thinking Models:** Native reasoning support (e.g. Qwen
   `chat_template_kwargs` on llama.cpp) with configurable thinking level.
-- **Continuity Scratchpad:** Character dossiers, location notes, and chapter
-  summaries that the agent reads and updates between chapters.
+- **Basic Memory Knowledge Graph:** Per-book or shared-universe Obsidian-ready
+  Markdown vaults with LLM autocategorisation (`taxonomy.md`), faceted tags,
+  semantic search, graph traversal, and three-layer duplicate resolution.
 - **Comprehensive Content Generation:** Creates everything from titles and
   chapter outlines to front and back matter.
 - **LaTeX Math Rendering:** Converts LaTeX math expressions into high-quality
   images.
 - **Advanced DOCX Styling:** Produces professionally formatted DOCX files with
-  customizable styles.
+  customisable styles.
 - **Intelligent Caching:** Caches LLM responses to speed up subsequent runs.
-- **Flexible Configuration:** Uses a `config.yaml` file for easy customization,
+- **Flexible Configuration:** Uses a `config.yaml` file for easy customisation,
   plus a GUI for non-interactive setup.
 
 ## Getting Started
@@ -33,6 +34,9 @@ back matter, and even marketing materials.
 ### Prerequisites
 
 - Python 3.12+
+- [Basic Memory](https://github.com/basicmachines-co/basic-memory) (`>= 1.0`)
+  for fiction continuity (`uv tool install basic-memory`, or auto-invoked via
+  `uvx basic-memory`).
 - A LaTeX distribution (e.g., [MiKTeX](https://miktex.org/),
   [MacTeX](https://www.tug.org/mactex/),
   [TeX Live](https://www.tug.org/texlive/))
@@ -53,7 +57,14 @@ back matter, and even marketing materials.
 
    ```bash
    pip install .
+   # Or with uv:
+   uv sync
    ```
+
+   For fiction generation, ensure
+   [Basic Memory](https://github.com/basicmachines-co/basic-memory) (`>= 1.0`)
+   is available on `PATH` (`uv tool install basic-memory`) or let the generator
+   invoke it automatically via `uvx basic-memory`.
 
 3. **Set up credentials (Optional — only needed for cloud providers):**
 
@@ -82,12 +93,19 @@ back matter, and even marketing materials.
    # Command-line mode with a custom configuration file
    python main.py --cli --config /path/to/my_config.yaml
 
+   # Command-line mode sharing a universe vault across multiple books
+   python main.py --cli --memory-dir output/universes/my_universe
+
    # GUI mode
    python main.py
    ```
 
    The generated book and marketing materials will be saved in the directory
-   specified in `config.yaml` (default is `"output"`).
+   specified in `config.yaml` (default is `"output"`). By default, each fiction
+   book gets an isolated Basic Memory vault under `output/memory/`; passing
+   `--memory-dir` (or setting `api_settings.memory_dir`) lets multiple books
+   share one Obsidian-ready universe vault while keeping each book's outline and
+   chapters separated under `books/<book_slug>/`.
 
 ## Documentation
 
@@ -98,8 +116,9 @@ Detailed technical documentation and architecture diagrams live in
   dependencies, CLI/GUI execution, and workspace layout.
 - [Book Generation Control Flow](docs/book-generation-flow.md) — master
   bootstrap, fiction and non-fiction pipelines, resumption, and fallbacks.
-- [LLM, Tau Agent & Scratchpad](docs/llm-and-agent-layer.md) — provider
-  resolution, caching, retries, agentic scratchpad tools, and deduplication.
+- [LLM, Tau Agent & Basic Memory](docs/llm-and-agent-layer.md) — provider
+  resolution, caching, retries, Basic Memory MCP tools, autocategorisation, and
+  three-layer entity resolution.
 - [Document Processing & DOCX Pipeline](docs/document-pipeline.md) — Markdown to
   HTML conversion, LaTeX math rendering, and Word section assembly.
 - [Testing & Development](docs/testing-and-development.md) — unit tests with
@@ -113,8 +132,13 @@ Detailed technical documentation and architecture diagrams live in
   and accessible (default: `http://localhost:11434/v1`). For cloud providers,
   ensure the matching API key is stored in `tau_credentials.json` (the GUI's
   *Project Credentials* panel can save and delete keys).
-- **File Permissions:** Make sure the script has write access to the output and
-  cache directories.
+- **Basic Memory Issues:** Verify `basic-memory --version` reports `1.0.0` or
+  newer (or ensure `uvx` is on `PATH`). You can also set
+  `api_settings.basic_memory_command` explicitly in `config.yaml`. If a run was
+  interrupted abruptly and left a stale `.basic-memory/run.lock`, the next run
+  clears dead-PID locks automatically.
+- **File Permissions:** Make sure the script has write access to the output,
+  memory, and cache directories.
 
 ## Contributing
 

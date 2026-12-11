@@ -1,10 +1,11 @@
-# LLM Backend, Tau Agent Loop & Continuity Scratchpad
+# LLM Backend, Tau Agent Loop & Basic Memory
 
 All model interactions pass through `src/llm/`, which wraps the Hugging Face
 **Tau** framework (`tau-ai`, `tau-agent`, `tau-coding`). This layer provides
 unified access to both local OpenAI-compatible servers and 28+ cloud providers,
-deterministic prompt caching, streaming telemetry, and scoped scratchpad tools
-for fiction continuity.
+deterministic prompt caching, streaming telemetry, and an MCP-to-Tau adapter
+connecting fiction generation to an isolated **Basic Memory (`>= 1.0`)**
+knowledge graph.
 
 ## 1. Provider Resolution & Pre-Flight Verification
 
@@ -106,121 +107,134 @@ delimiters that local models sometimes leak into regular text deltas:
 - Leaked template markers (`<end_of_turn>`, `<start_of_turn>`, `<bos>`, `<eos>`,
   and channel tags)
 
-## 3. Agentic Fiction Loop & Scratchpad Tools
+## 3. Agentic Fiction Loop & Basic Memory MCP Tools
 
-When `api_settings.enable_scratchpad_tools` is `true` (default), fiction
-generation uses two agentic Tau sessions per chapter:
+When `api_settings.enable_memory_tools` is `true` (default), fiction generation
+opens a single per-run `BasicMemoryMcpSession` (over `stdio` via the
+MIT-licensed `mcp` client SDK) and runs two agentic Tau sessions per chapter
+(plus an optional periodic consolidation pass):
 
 1. **Chapter Writing (`generate_fiction_chapter`)**: Equips `AgentHarness` with
-   6 **read-only** tools (`execution_mode="parallel"`), capped at
+   5 **read-only** `bm_*` tools (`execution_mode="parallel"`), capped at
    `api_settings.max_turns` (default `8`).
-2. **Continuity Update (`update_scratchpad_entities`)**: Equips `AgentHarness`
-   with all 6 read tools plus 2 **write** tools (`execution_mode="sequential"`),
-   capped at `max(api_settings.max_turns, 12)` turns.
+2. **Continuity Sync (`BookMemoryStore.update_book_memory_after_chapter`)**:
+   Equips `AgentHarness` with the 5 read tools plus 3 **sequential** write tools
+   (`bm_write` guarded by the semantic Create Gate, `bm_edit`, and
+   `merge_memory_notes`), capped at `max(api_settings.max_turns, 12)` turns.
+3. **Periodic Consolidation (`BookMemoryStore.run_consolidation_pass`)**: Every
+   `memory_consolidation_interval` chapters (default `10`) and on completion,
+   reviews shortlisted near-duplicate pairs surfaced via `bm_search` and merges
+   confirmed semantic duplicates via `merge_memory_notes`.
 
 ```mermaid
 sequenceDiagram
     participant Orch as Orchestrator
     participant Fic as generators/fiction.py
-    participant Pad as generators/scratchpad.py
+    participant Store as memory/book_memory.py
     participant Harn as tau_agent.AgentHarness
     participant LLM as LLM Provider
-    participant Tools as Scoped Scratchpad Tools
+    participant Bridge as llm/memory_tools.py
+    participant BM as basic-memory MCP (stdio)
 
-    Note over Orch,Tools: Phase A — Single-Pass Chapter Writing (Read-Only Tools)
-    Orch->>Fic: generate_fiction_chapter(summaries, outline, scratchpad_dir)
-    Fic->>Tools: create_scratchpad_read_tools(scratchpad_dir)
+    Note over Orch,BM: Phase A — Single-Pass Chapter Writing (Read-Only bm_* Tools)
+    Orch->>Fic: generate_fiction_chapter(summaries, outline, book_memory)
+    Fic->>Bridge: create_memory_read_tools(book_memory)
     Fic->>Harn: call_llm_api(prompt, tools=read_tools, use_cache=False)
-    Harn->>LLM: System + chapter prompt + 6 read tool schemas
+    Harn->>LLM: System + chapter prompt + 5 read bm_* tool schemas
     loop Up to max_turns (default 8)
-        LLM-->>Harn: ToolCall (e.g. read_character_note / read_location_note)
-        Harn->>Tools: execute() [parallel]
-        Tools->>Pad: find_existing_*_file() & read markdown
-        Pad-->>Tools: Dossier markdown text
-        Tools-->>Harn: AgentToolResult
+        LLM-->>Harn: ToolCall (bm_search / bm_context / bm_read / bm_find / bm_list)
+        Harn->>Bridge: execute() [parallel, injects project="universe"]
+        Bridge->>BM: MCP call_tool over stdio (background loop thread)
+        BM-->>Bridge: Markdown / JSON graph result
+        Bridge-->>Harn: AgentToolResult
         Harn->>LLM: Tool result message
     end
     LLM-->>Harn: Final chapter Markdown prose
     Harn-->>Fic: Cleaned chapter prose
     Fic-->>Orch: final_content
-    Orch->>Pad: save_chapter_content() & save_chapter_summary()
+    Orch->>Store: save_chapter_prose() & save_chapter_summary()
 
-    Note over Orch,Tools: Phase B — Post-Chapter Continuity Sync (Read + Write Tools)
-    Orch->>Pad: update_scratchpad_entities(chapter_title, final_content, chapter_num)
-    Pad->>Tools: create_scratchpad_read_tools() + create_scratchpad_write_tools()
-    Pad->>Harn: call_llm_api(prompt, tools=read+write, max_turns>=12, use_cache=False)
-    Harn->>LLM: Continuity editor prompt + chapter text + 8 tool schemas
+    Note over Orch,BM: Phase B — Post-Chapter Continuity Sync (Read + Guarded Write Tools)
+    Orch->>Store: update_book_memory_after_chapter(title, final_content, chapter_num)
+    Store->>Bridge: create_memory_read_tools() + create_memory_write_tools()
+    Store->>Harn: call_llm_api(prompt, tools=read+write, max_turns>=12, use_cache=False)
+    Harn->>LLM: Continuity editor prompt + taxonomy + overviews + chapter text
     loop Up to max(max_turns, 12)
-        LLM-->>Harn: ToolCall (upsert_character_note / upsert_location_note)
-        Harn->>Tools: execute() [sequential]
-        Tools->>Pad: upsert_character_entity() / upsert_location_entity()
-        Pad-->>Tools: Updated dossier + synced summary.md (stats++)
-        Tools-->>Harn: Confirmation AgentToolResult
+        LLM-->>Harn: ToolCall (bm_edit / bm_write / merge_memory_notes)
+        Harn->>Bridge: execute() [sequential, Create Gate & archive guard]
+        Bridge->>BM: MCP call_tool over stdio
+        BM-->>Bridge: Updated note / JSON confirmation
+        Bridge-->>Harn: AgentToolResult (or DUPLICATE_REDIRECT / POSSIBLE_DUPLICATE_FOUND)
         Harn->>LLM: Tool result message
     end
     LLM-->>Harn: One-sentence confirmation
-    Harn-->>Pad: Final text + stats dict
-    alt stats total == 0 and legacy Markdown markers present
-        Pad->>Pad: Fallback _apply_scratchpad_updates()
+    Harn-->>Store: Final text + stats dict
+    alt total mutations == 0 and legacy Markdown markers present
+        Store->>Store: Fallback _apply_markdown_updates()
     end
 ```
 
-### Scoped Scratchpad Tool Catalogue
+### Curated Basic Memory Tool Catalogue
 
-All tools created in `src/llm/tools.py` are strictly bound to their
-`scratchpad_dir`—there is no arbitrary filesystem access.
+`src/llm/memory_tools.py` discovers tool schemas from MCP `list_tools()`, strips
+hidden project-scoping parameters (`project`, `projects`, `all_projects`),
+normalises Pydantic `anyOf`/`$defs` unions for local OpenAI-compatible tool
+callers (`llama.cpp`), and injects `project="universe"` automatically.
+Destructive or administrative MCP tools (`bm_delete`, `bm_move`, `bm_project_*`,
+`bm_man`) are never exposed to the LLM.
 
-| Tool Name                | Mode               | Parameters                            | Behaviour                                                                          |
-| ------------------------ | ------------------ | ------------------------------------- | ---------------------------------------------------------------------------------- |
-| `list_characters`        | Parallel (Read)    | none                                  | Returns `character/summary.md` (or available filenames).                           |
-| `read_character_note`    | Parallel (Read)    | `name: string`                        | Reads one character's full Markdown dossier.                                       |
-| `list_locations`         | Parallel (Read)    | none                                  | Returns `location/summary.md` (or available filenames).                            |
-| `read_location_note`     | Parallel (Read)    | `name: string`                        | Reads one location's full Markdown dossier.                                        |
-| `list_chapter_summaries` | Parallel (Read)    | none                                  | Lists saved chapter numbers and titles from `chapters/`.                           |
-| `read_chapter_summary`   | Parallel (Read)    | `chapter_num: integer`                | Reads `chapter_<NN>_*_summary.md` for a prior chapter.                             |
-| `upsert_character_note`  | Sequential (Write) | `name`, `summary`, `development_note` | Updates or creates character dossier and syncs `character/summary.md`.             |
-| `upsert_location_note`   | Sequential (Write) | `name`, `summary`, `development_note` | Canonicalises name, updates/creates location dossier, syncs `location/summary.md`. |
+| Tool Name            | Mode               | Behaviour                                                                                                |
+| -------------------- | ------------------ | -------------------------------------------------------------------------------------------------------- |
+| `bm_list`            | Parallel (Read)    | Lists subdirectories and notes in one vault folder.                                                      |
+| `bm_find`            | Parallel (Read)    | Recursively finds notes by filename glob or YAML frontmatter filters (e.g. `type`, `tags`, `status`).    |
+| `bm_search`          | Parallel (Read)    | Ranked hybrid (vector + SQLite FTS5) or text search across the vault with tag/type/path filters.         |
+| `bm_read`            | Parallel (Read)    | Reads a note by path, permalink, `memory://` URL, or title (with section/line/token slicing).            |
+| `bm_context`         | Parallel (Read)    | Traverses `[[WikiLink]]` relations and observations 1–5 hops outward from a note.                        |
+| `bm_write`           | Sequential (Write) | Creates or replaces a note, guarded by cross-book archive protection and the Layer 2 Create Gate.        |
+| `bm_edit`            | Sequential (Write) | Incrementally appends, replaces sections, or updates frontmatter (`aliases`, `tags`), archive-protected. |
+| `merge_memory_notes` | Sequential (Write) | Deterministically merges duplicate notes (aliases, tags, observations, relations) and rewrites links.    |
 
 ### Static Fallback When Tools Are Disabled
 
-If `api_settings.enable_scratchpad_tools` is `false`:
+If `api_settings.enable_memory_tools` is `false`:
 
-1. `generate_fiction_chapter()` runs `detect_relevant_entities()` over the
-   chapter title and summary (matching full names, normalised location keys, or
-   tokens longer than 3 characters, falling back to the first 4 characters and
-   first 3 locations if none match), statically injects those dossiers into a
-   single-turn cached prompt, and caches the chapter response.
-2. `update_scratchpad_entities()` sends a single-turn cached prompt requesting
-   `--- CHARACTERS UPDATE ---` / `--- LOCATIONS UPDATE ---` Markdown blocks and
-   applies them via `_apply_scratchpad_updates()`.
+1. `generate_fiction_chapter()` calls
+   `BookMemoryStore.retrieve_chapter_context()`, which queries `bm_search` and
+   1-hop `bm_context` programmatically and injects the retrieved dossiers into a
+   single-turn cached prompt.
+2. `update_book_memory_after_chapter()` sends a single-turn cached prompt
+   requesting `--- CHARACTERS UPDATE ---` / `--- LOCATIONS UPDATE ---` Markdown
+   blocks and persists them via `BookMemoryStore.upsert_entity()`.
 
-## 4. Scratchpad Persistence & Entity Deduplication
+## 4. Vault Isolation, Autocategorisation & Three-Layer Entity Resolution
 
-`src/generators/scratchpad.py` maintains three subdirectories under
-`<base_scratchpad_dir>/<model_slug>/<topic_slug>/`:
+Every backing directory (automatic
+`<base_memory_dir>/<model_slug>/<topic_slug>/` or explicit shared-universe
+`api_settings.memory_dir`) stores its own `.basic-memory/config.json`,
+`memory.db`, and `run.lock` (advisory PID lock) and never reads or modifies
+`~/.basic-memory/`.
 
-- `character/summary.md` + `<Character_Name>.md`: Each dossier stores
-  `## Short Summary` (updated in place) and `## Story Developments` (prepended
-  with `- **Chapter N:** ...` entries on every update).
-- `location/summary.md` + `<Location_Name>.md`: Same structure, with extra
-  canonicalisation to prevent duplicates such as `"The Whitehall Bunker"`,
-  `"whitehall_bunker"`, and `"Whitehall Bunker (Sub-level)"`.
-- `chapters/chapter_<NN>_<Title>.md` + `chapter_<NN>_<Title>_summary.md`:
-  Chapter completion checkpoints enabling safe resumption after interruptions.
-
-### 6-Stage Location Matching (`find_existing_location_file`)
-
-To avoid fragmenting a single place across multiple files, location lookups
-check existing files in six escalating stages before creating a new dossier:
-
-1. Exact sanitised filename (`<safe_name>.md`).
-2. Canonical Title-Case sanitised filename (`title_case_location_name`, which
-   strips leading articles `"The"`, `"A"`, `"An"` while preserving uppercase
-   acronyms such as `MI6`, `UK`, `HQ`).
-3. Normalised key match across existing filename stems
-   (`normalize_location_key`).
-4. Normalised key match against the `# Heading` inside each Markdown file.
-5. Parenthetical suffix stripping on the query (e.g. matching `"Tower (East)"`
-   to `"Tower"`).
-6. Parenthetical suffix stripping on existing filenames (matching `"Tower"` to
-   `"Tower (East)"`).
+- **Two-tier vault namespace**: Shared universe concepts (`taxonomy.md`,
+  `characters/`, `locations/`, and genre categories) live at the vault root,
+  while each book's registry (`book.md`), `overview/`, `chapters/` summaries,
+  and `manuscript/` prose checkpoints are isolated under `books/<book_slug>/`.
+- **Autocategorisation & faceted tagging**: On a fresh vault,
+  `generate_universe_taxonomy()` asks the LLM to propose 2–5 genre-appropriate
+  categories beyond core `characters/` and `locations/` and records them in
+  `taxonomy.md`. Pre-existing vaults inherit `taxonomy.md` or auto-discover
+  their existing folders. Freeform faceted `tags` (affiliations, status, arcs,
+  book provenance) are stored in YAML frontmatter and inline `#tags`.
+- **Three-layer semantic entity resolution**:
+  1. **Layer 1 (`aliases` + search-before-write)**: Every note maintains a YAML
+     `aliases` list; the continuity editor searches before creating notes and
+     records nicknames/paraphrases under `aliases`.
+  2. **Layer 2 (`bm_write` Create Gate)**: New-note writes are intercepted by
+     `src/llm/memory_tools.py`. Exact, canonicalised, or alias matches trigger a
+     hard `DUPLICATE_REDIRECT` to `bm_edit`. Semantic/FTS near-matches trigger a
+     `POSSIBLE_DUPLICATE_FOUND` soft refusal inside the same turn listing
+     candidate summaries so the LLM can either edit the existing note or re-call
+     `bm_write(..., confirm_new=true)`.
+  3. **Layer 3 (`merge_memory_notes` + consolidation)**: Handles mid-story
+     identity reveals and multi-book drift by merging aliases, tags,
+     observations, and relations, rewriting `[[WikiLinks]]` across referencing
+     notes, and removing the superseded file.

@@ -6,8 +6,9 @@ provider, prepares topic-scoped directories, fills in any omitted metadata, and
 classifies the book as fiction or non-fiction before dispatching to one of two
 dedicated pipelines:
 
-1. **Fiction pipeline** (`run_generation_process_fiction`): plot-first,
-   scratchpad-backed, resumable per chapter, with optional agentic tool use.
+1. **Fiction pipeline** (`run_generation_process_fiction`): plot-first, Basic
+   Memory knowledge-graph backed (per-book or shared universe), resumable per
+   chapter, with optional agentic MCP tool use.
 2. **Non-fiction pipeline** (`run_generation_process_non_fiction`): two-pass
    structure-first generation where chapter summaries drive auxiliary matter and
    cross-chapter section breakdowns.
@@ -33,7 +34,7 @@ flowchart TD
     topic_ok -- "Yes" --> dirs
     has_topic -- "Yes" --> dirs
 
-    dirs["Compute topic- & model-scoped dirs:\ncache_dir, scratchpad_dir,\nequation_image_dir"] --> has_set{"setting\nconfigured?"}
+    dirs["Compute topic- & model-scoped dirs:\ncache_dir, memory_dir,\nequation_image_dir"] --> has_set{"setting\nconfigured?"}
     has_set -- "No" --> gen_set["generate_setting()\n(fallback placeholder on failure)"]
     has_set -- "Yes" --> author_check
     gen_set --> author_check
@@ -72,10 +73,11 @@ flowchart TD
 - **Pre-flight fail-fast**: `verify_provider_connection()` validates provider
   settings, checks credentials, and (for local servers) probes `/v1/models` and
   `/health` before creating any output directories or making LLM calls.
-- **Directory scoping**: `cache_dir` and `scratchpad_dir` are computed
-  immediately after `main_topic` is known, so all subsequent metadata calls
-  (`setting`, `writing_tone`, `book_title`, `is_non_fiction`) benefit from the
-  topic-specific SHA-256 prompt cache.
+- **Directory scoping**: `cache_dir` and the default per-book `memory_dir` are
+  computed immediately after `main_topic` is known, so all subsequent metadata
+  calls (`setting`, `writing_tone`, `book_title`, `is_non_fiction`) benefit from
+  the topic-specific SHA-256 prompt cache. Setting `api_settings.memory_dir` (or
+  `--memory-dir`) overrides the vault path directly for shared-universe runs.
 - **Genre classification**: If `generation_params.is_fiction` is already a
   boolean in `config.yaml`, `is_book_non_fiction()` reuses it without calling
   the LLM. Otherwise it asks the LLM for `"yes"` or `"no"` and defaults to
@@ -83,47 +85,55 @@ flowchart TD
 
 ## 2. Fiction Pipeline Control Flow
 
-`run_generation_process_fiction()` builds a master plot, maintains evolving
-character and location dossiers in the scratchpad, writes chapters sequentially
-with crash/interruption resumption, and generates front matter, back matter, and
-marketing material *after* all chapters have been written so summaries reflect
-the actual narrative prose rather than initial outline plans.
+`run_generation_process_fiction()` manages an isolated Basic Memory MCP session
+for the duration of the book run, handles three startup states (fresh vault, new
+book in an existing shared-universe vault, or resuming an interrupted book),
+writes chapters sequentially with crash resumption, runs optional periodic
+duplicate consolidation, and generates front matter, back matter, and marketing
+material *after* all chapters have been written so summaries reflect the actual
+narrative prose rather than initial outline plans.
 
 ```mermaid
 flowchart TD
-    f_start(["Start: run_generation_process_fiction"]) --> story["1. generate_overall_story()\n(~2000-word master plot)"]
-    story --> story_ok{"Overall story\ngenerated?"}
-    story_ok -- "No" --> f_exit1(["Fatal: sys.exit(1)"])
-    story_ok -- "Yes" --> pad_chk{"has_initialized_scratchpad()\ncharacter & location\nsummary.md populated?"}
+    f_start(["Start: run_generation_process_fiction"]) --> open_bm["Open BookMemoryStore\n(BasicMemoryMcpSession + VaultLock)"]
+    open_bm --> book_chk{"has_initialised_book()\nbooks/<book_slug>/book.md\ninitialised?"}
 
-    pad_chk -- "Yes (Resume)" --> load_pad["Load characters & locations\nfrom scratchpad/"]
-    pad_chk -- "No (Fresh)" --> gen_chars["2. generate_character_list()\n(guided by overall_story)"]
-    gen_chars --> gen_locs["3. generate_location_list()\n(deduplicated & canonicalised)"]
-    gen_locs --> init_pad["init_scratchpad()\nwrite character/, location/,\nsummary.md & chapters/"]
+    book_chk -- "Yes (Resume)" --> load_book["Load overall-story.md,\ncharacters & locations\nfrom Basic Memory"]
+    book_chk -- "No (New Book)" --> uni_chk{"has_existing_universe()\nShared universe vault\nalready populated?"}
 
-    load_pad --> outline
-    init_pad --> outline
-    outline["4. generate_fiction_chapter_outline()\n(fiction_chapter_count chapters:\ntitle + initial summary)"] --> out_ok{"Chapters\nparsed?"}
+    uni_chk -- "Yes (Shared Universe)" --> uni_ctx["build_universe_context()\n-> generate_overall_story(universe_context)\n-> discover_or_seed_taxonomy()"]
+    uni_ctx --> uni_seed["generate_character_list() &\ngenerate_location_list() with existing rosters\n-> non-destructive initialise_book_memory()"]
+
+    uni_chk -- "No (Fresh Vault)" --> fresh_story["generate_overall_story()\n-> generate_universe_taxonomy()"]
+    fresh_story --> fresh_seed["generate_character_list() &\ngenerate_location_list()\n-> initialise_book_memory()"]
+
+    load_book --> outline
+    uni_seed --> outline
+    fresh_seed --> outline
+    outline["4. generate_fiction_chapter_outline()\n+ save_chapter_outline()"] --> out_ok{"Chapters\nparsed?"}
     out_ok -- "No" --> f_exit2(["Fatal: sys.exit(1)"])
     out_ok -- "Yes" --> loop_start
 
     subgraph ch_loop["5. Sequential Chapter Loop (chapter_num = 1 .. N)"]
-        loop_start["Next chapter\n(title, planned summary)"] --> resume{"load_chapter_from_scratchpad()\ncompleted chapter\nexists on disk?"}
+        loop_start["Next chapter\n(title, planned summary)"] --> resume{"load_chapter_checkpoint()\nbooks/<book_slug>/manuscript/\nchapter complete?"}
         resume -- "Yes" --> reuse["Reuse saved prose & summary;\nappend to body_matter &\nprevious_chapters_summaries"]
-        resume -- "No" --> tool_mode{"enable_scratchpad_tools\nand scratchpad_dir?"}
+        resume -- "No" --> tool_mode{"enable_memory_tools\nand book_memory?"}
 
-        tool_mode -- "Yes (Agentic)" --> write_agent["generate_fiction_chapter()\nTau AgentHarness with 6 read tools\n(use_cache=False)"]
-        tool_mode -- "No (Static)" --> write_static["detect_relevant_entities()\n+ inject specific notes\n-> single-turn cached call"]
+        tool_mode -- "Yes (Agentic)" --> write_agent["generate_fiction_chapter()\nTau AgentHarness with 5 read bm_* tools\n(use_cache=False)"]
+        tool_mode -- "No (Static)" --> write_static["retrieve_chapter_context()\n(bm_search + bm_context)\n-> single-turn cached call"]
 
-        write_agent --> save_ch["save_chapter_content()\nchapters/chapter_NN_{Title}.md\n+ store in body_matter"]
+        write_agent --> save_ch["save_chapter_prose()\nbooks/<book_slug>/manuscript/chapter_NN_*.md\n+ store in body_matter"]
         write_static --> save_ch
 
         save_ch --> ch_ok{"Chapter content\nvalid?"}
-        ch_ok -- "No" --> skip_upd["Log warning;\nskip summary & entity updates"]
+        ch_ok -- "No" --> skip_upd["Log warning;\nskip summary & memory updates"]
         ch_ok -- "Yes" --> summ_ch["summarize_fiction_chapter()\n(fallback to outline summary)"]
-        summ_ch --> save_sum["save_chapter_summary()\nchapters/chapter_NN_{Title}_summary.md"]
-        save_sum --> upd_ent["update_scratchpad_entities()\nagentic read+write tools\n(or Markdown fallback)"]
-        upd_ent --> rec_sum["Append Chapter N summary to\nprevious_chapters_summaries"]
+        summ_ch --> save_sum["save_chapter_summary()\nbooks/<book_slug>/chapters/chapter_NN_*_summary.md"]
+        save_sum --> upd_ent["update_book_memory_after_chapter()\nbm_* read+write + Create Gate +\nmerge_memory_notes (or Markdown fallback)"]
+        upd_ent --> cons_chk{"Periodic consolidation\ninterval reached?"}
+        cons_chk -- "Yes" --> cons_run["run_consolidation_pass()\nmerge confirmed near-duplicates"]
+        cons_chk -- "No" --> rec_sum
+        cons_run --> rec_sum["Append Chapter N summary to\nprevious_chapters_summaries"]
         skip_upd --> rec_sum
         reuse --> more_ch
         rec_sum --> more_ch{"More\nchapters?"}
@@ -131,29 +141,34 @@ flowchart TD
     end
 
     more_ch -- "No" --> build_ctx["Combine final chapter summaries\n-> summary_context"]
-    build_ctx --> ov_sum["generate_overall_summary()\n-> save_summary_to_markdown()\n({Title}_Summary.md)"]
+    build_ctx --> ov_sum["generate_overall_summary()\n-> save_summary_to_markdown()\n+ mark_book_complete()"]
     ov_sum --> fm["generate_front_matter()\n(subtitle, title page, copyright,\ndedication, preface, optional\nforeword & acknowledgements)"]
     fm --> bm["generate_back_matter()\n(optional multi-subsection appendix\n& about the author)"]
     bm --> blurb["generate_book_blurb()\n-> assemble_marketing_docx()\n(incl. overall_story &\nchapter_breakdown)"]
     blurb --> main_docx["assemble_docx()\n({Title}.docx)"]
-    main_docx --> f_done(["Return to orchestrator"])
+    main_docx --> f_done(["Close Basic Memory session & return"])
 ```
 
 ### Key Fiction Pipeline Behaviours
 
 - **Interruption safety**: Completed chapters are saved under
-  `scratchpad/.../chapters/chapter_NN_<Title>.md` alongside their `*_summary.md`
-  file. Re-running the application skips already completed chapters (and also
-  recognises legacy `*_pass2.md` checkpoints).
+  `books/<book_slug>/manuscript/chapter_NN_<Title>.md` alongside their summaries
+  under `books/<book_slug>/chapters/`. Re-running skips completed chapters
+  without interfering with other books in the same universe vault.
+- **Shared-universe continuity**: Pointing multiple books at the same
+  `api_settings.memory_dir` (or `--memory-dir`) shares `taxonomy.md`,
+  `characters/`, `locations/`, genre categories, and completed `books/*/book.md`
+  synopses across instalments without overwriting existing dossiers or chapter
+  archives.
+- **Autocategorisation & deduplication**: Fresh universes invoke
+  `generate_universe_taxonomy()` to propose 2–5 genre-appropriate categories in
+  `taxonomy.md`, while three-layer entity resolution (`aliases`, the `bm_write`
+  semantic Create Gate, and periodic/end-of-book `run_consolidation_pass()`)
+  keeps synonymous concepts in one canonical note.
 - **Rolling narrative memory**: After each chapter is written,
-  `summarize_fiction_chapter()` replaces the outline's planned summary with a
-  summary of what was *actually* written, and `update_scratchpad_entities()`
-  updates character and location dossiers before the next chapter starts.
-- **Character list override**: Note that `generate_character_list()` honours
-  `generation_params.generate_character_list`. If it is explicitly `false`,
-  `character/summary.md` is still initialised as a header-only file, and
-  subsequent chapters can still add newly introduced characters via
-  `upsert_character_note`.
+  `summarize_fiction_chapter()` replaces the planned summary with a summary of
+  what was *actually* written, and `update_book_memory_after_chapter()` updates
+  the Basic Memory knowledge graph before the next chapter starts.
 
 ## 3. Non-Fiction Pipeline Control Flow
 
@@ -209,15 +224,15 @@ flowchart TD
 
 ## Fiction vs. Non-Fiction Pipeline Comparison
 
-| Aspect                        | Fiction Pipeline                                                                              | Non-Fiction Pipeline                                                       |
-| ----------------------------- | --------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| Master planning artefact      | ~2,000-word `overall_story` + character & location lists                                      | Numbered chapter title outline                                             |
-| Chapter structure             | Single continuous narrative block (`title: ""`) per chapter                                   | Multiple named sections (`Heading 2`) per chapter                          |
-| Continuity mechanism          | Persistent scratchpad dossiers (`character/`, `location/`) + post-write chapter summaries     | Rolling Pass 1 chapter summaries injected into `generate_section_titles()` |
-| Agentic Tau tool use          | Enabled by default (`enable_scratchpad_tools: true`) for chapter writing and entity updates   | Single-turn cached prompts only (`tools=None`)                             |
-| Resumption after interruption | Scratchpad chapter checkpoints (`chapters/chapter_NN_*.md`) + API cache for single-turn steps | SHA-256 prompt API cache (`output/api_cache/`)                             |
-| Auxiliary matter timing       | Generated **after** all chapters (uses actual post-write chapter summaries)                   | Generated **between** Pass 1 and Pass 2 (uses planned chapter summaries)   |
-| Marketing DOCX extras         | Includes *Overall Story* and *Chapter Breakdown* sections                                     | Book Details, Blurb, Book Summary, and About the Author                    |
+| Aspect                        | Fiction Pipeline                                                                                | Non-Fiction Pipeline                                                       |
+| ----------------------------- | ----------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| Master planning artefact      | ~2,000-word `overall_story` + character & location lists                                        | Numbered chapter title outline                                             |
+| Chapter structure             | Single continuous narrative block (`title: ""`) per chapter                                     | Multiple named sections (`Heading 2`) per chapter                          |
+| Continuity mechanism          | Basic Memory knowledge graph (`taxonomy.md`, shared dossiers, `[[WikiLinks]]`) + book summaries | Rolling Pass 1 chapter summaries injected into `generate_section_titles()` |
+| Agentic Tau tool use          | Enabled by default (`enable_memory_tools: true`) for chapter writing, updates & consolidation   | Single-turn cached prompts only (`tools=None`)                             |
+| Resumption after interruption | Per-book checkpoints (`books/<book_slug>/manuscript/chapter_NN_*.md`) + API cache               | SHA-256 prompt API cache (`output/api_cache/`)                             |
+| Auxiliary matter timing       | Generated **after** all chapters (uses actual post-write chapter summaries)                     | Generated **between** Pass 1 and Pass 2 (uses planned chapter summaries)   |
+| Marketing DOCX extras         | Includes *Overall Story* and *Chapter Breakdown* sections                                       | Book Details, Blurb, Book Summary, and About the Author                    |
 
 ## Error Handling & Fallback Behaviour
 
@@ -225,14 +240,14 @@ The pipelines distinguish between **fatal structural prerequisites** (which exit
 immediately with `sys.exit(1)`) and **recoverable content failures** (which
 insert a placeholder or fall back to a safe default so long runs can complete):
 
-| Stage / Failure                                                     | Behaviour                                                                                                            |
-| ------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `config.yaml` missing or invalid YAML                               | Prints to `stderr` and calls `sys.exit(1)`.                                                                          |
-| `verify_provider_connection()` fails                                | Logs error and calls `sys.exit(1)` before generation starts.                                                         |
-| `main_topic`, `author_name`, or `book_title` cannot be resolved     | Logs critical/error message and calls `sys.exit(1)`.                                                                 |
-| `overall_story` or chapter outline fails                            | Logs critical/error message and calls `sys.exit(1)`.                                                                 |
-| `setting` or `writing_tone` fails                                   | Uses placeholder setting or `DEFAULT_WRITING_TONE`.                                                                  |
-| `determine_gender_from_name()` fails                                | Falls back to `"other"`.                                                                                             |
-| Single chapter or section fails after retries                       | Inserts a `**Content generation failed ...**` marker (and skips fiction summary/scratchpad update for that chapter). |
-| Front/back matter element fails                                     | Inserts `[<Element> content generation failed.]`, which `assemble_docx()` detects and omits from the final book.     |
-| Any API call exhausts retries with `terminate_on_api_failure: true` | `call_llm_api()` logs critical error and immediately calls `sys.exit(1)`.                                            |
+| Stage / Failure                                                     | Behaviour                                                                                                        |
+| ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `config.yaml` missing or invalid YAML                               | Prints to `stderr` and calls `sys.exit(1)`.                                                                      |
+| `verify_provider_connection()` fails                                | Logs error and calls `sys.exit(1)` before generation starts.                                                     |
+| `main_topic`, `author_name`, or `book_title` cannot be resolved     | Logs critical/error message and calls `sys.exit(1)`.                                                             |
+| `overall_story` or chapter outline fails                            | Logs critical/error message and calls `sys.exit(1)`.                                                             |
+| `setting` or `writing_tone` fails                                   | Uses placeholder setting or `DEFAULT_WRITING_TONE`.                                                              |
+| `determine_gender_from_name()` fails                                | Falls back to `"other"`.                                                                                         |
+| Single chapter or section fails after retries                       | Inserts a `**Content generation failed ...**` marker (and skips fiction summary/memory update for that chapter). |
+| Front/back matter element fails                                     | Inserts `[<Element> content generation failed.]`, which `assemble_docx()` detects and omits from the final book. |
+| Any API call exhausts retries with `terminate_on_api_failure: true` | `call_llm_api()` logs critical error and immediately calls `sys.exit(1)`.                                        |
