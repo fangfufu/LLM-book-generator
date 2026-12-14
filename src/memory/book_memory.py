@@ -45,6 +45,9 @@ from src.models import (
     CritiqueIssue,
     CritiqueSeverity,
     CritiqueVerdict,
+    GlobalReviewChangeRequest,
+    GlobalReviewReport,
+    GlobalReviewStatus,
     PartPlan,
     PublishingPlan,
     RunTelemetry,
@@ -2324,6 +2327,181 @@ class BookMemoryStore:
         if lines and lines[0].startswith("# "):
             body = "\n".join(lines[1:]).strip()
         return body.strip() or None
+
+    @property
+    def global_review_path(self) -> str:
+        """Relative vault path for the Phase 3A global review checkpoint."""
+        return f"{self.publishing_folder}/global_review.md"
+
+    def save_global_review(self, report: GlobalReviewReport) -> str:
+        """Persists the Phase 3A global manuscript review checkpoint."""
+        req_dicts = [
+            {
+                "chapter_num": int(req.chapter_num),
+                "affected_sections": list(req.affected_sections),
+                "category": req.category,
+                "description": req.description,
+                "suggestion": req.suggestion,
+            }
+            for req in report.change_requests
+        ]
+        fm: dict[str, Any] = {
+            "title": f"{self.book_title} — Global Review",
+            "type": "global_review",
+            "book_slug": self.book_slug,
+            "verdict": report.verdict,
+            "status": report.status,
+            "strengths": list(report.strengths),
+            "applied_chapters": [int(n) for n in report.applied_chapters],
+            "change_requests": req_dicts,
+            "tags": ["publishing", "global_review", f"book-{self.book_slug}"],
+        }
+        lines = [
+            f"# {self.book_title} — Global Manuscript Review",
+            "",
+            f"- **Verdict**: {report.verdict}",
+            f"- **Status**: {report.status}",
+            "",
+            "## Overall Assessment",
+            "",
+            report.overall_assessment.strip(),
+        ]
+        if report.strengths:
+            lines.extend(["", "## Key Strengths", ""])
+            lines.extend(f"- {s}" for s in report.strengths)
+        if report.change_requests:
+            lines.extend(["", "## Change Requests", ""])
+            for req in report.change_requests:
+                sec = (
+                    f" [{', '.join(req.affected_sections)}]"
+                    if req.affected_sections
+                    else ""
+                )
+                lines.append(
+                    f"- **Chapter {req.chapter_num}{sec}** ({req.category}): "
+                    f"{req.description}"
+                )
+                if req.suggestion:
+                    lines.append(f"  - Suggestion: {req.suggestion}")
+        body = "\n".join(lines).strip() + "\n"
+        return self._write_note(
+            self.global_review_path,
+            render_markdown_note(fm, body),
+            overwrite=True,
+            note_type="global_review",
+        )
+
+    def load_global_review(self) -> GlobalReviewReport | None:
+        """Loads persisted Phase 3A global review report if present."""
+        note = self._read_note_json(self.global_review_path)
+        if not note:
+            return None
+        fm, body = split_frontmatter(str(note.get("content") or ""))
+        fm_api = note.get("frontmatter")
+        if isinstance(fm_api, Mapping):
+            fm = {**fm, **dict(fm_api)}
+        raw_verdict = str(fm.get("verdict") or "approve").strip().lower()
+        verdict: CritiqueVerdict = "revise" if raw_verdict == "revise" else "approve"
+        raw_status = str(fm.get("status") or "pending").strip().lower()
+        status: GlobalReviewStatus = (
+            cast(GlobalReviewStatus, raw_status)
+            if raw_status in ("pending", "in_progress", "complete")
+            else "pending"
+        )
+        assessment = ""
+        m = re.search(
+            r"##\s+Overall Assessment\s+(.*?)(?=\n##\s+|\Z)",
+            body,
+            flags=re.DOTALL,
+        )
+        if m:
+            assessment = m.group(1).strip()
+        if not assessment:
+            assessment = str(fm.get("overall_assessment") or "").strip()
+
+        strengths = tuple(_normalise_str_list(fm.get("strengths")))
+        applied_raw = fm.get("applied_chapters")
+        applied: list[int] = []
+        if isinstance(applied_raw, list):
+            for val in applied_raw:
+                try:
+                    num = int(val)
+                except (TypeError, ValueError):
+                    continue
+                if num not in applied:
+                    applied.append(num)
+
+        reqs: list[GlobalReviewChangeRequest] = []
+        raw_reqs = fm.get("change_requests")
+        if isinstance(raw_reqs, list):
+            for entry in raw_reqs:
+                if not isinstance(entry, Mapping):
+                    continue
+                try:
+                    ch_num = int(entry.get("chapter_num") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if ch_num <= 0:
+                    continue
+                reqs.append(
+                    GlobalReviewChangeRequest(
+                        chapter_num=ch_num,
+                        affected_sections=tuple(
+                            _normalise_str_list(entry.get("affected_sections"))
+                        ),
+                        category=str(entry.get("category") or "coherence").strip(),
+                        description=str(entry.get("description") or "").strip(),
+                        suggestion=str(entry.get("suggestion") or "").strip(),
+                    )
+                )
+
+        return GlobalReviewReport(
+            verdict=verdict,
+            overall_assessment=assessment,
+            strengths=strengths,
+            change_requests=tuple(reqs),
+            applied_chapters=tuple(applied),
+            status=status,
+        )
+
+    def mark_global_review_chapter_applied(
+        self, chapter_num: int
+    ) -> GlobalReviewReport:
+        """Records ``chapter_num`` as revised during Phase 3A."""
+        report = self.load_global_review()
+        if report is None:
+            raise RuntimeError(
+                "Cannot mark global review chapter before saving report."
+            )
+        applied = list(report.applied_chapters)
+        if chapter_num not in applied:
+            applied.append(int(chapter_num))
+        updated = GlobalReviewReport(
+            verdict=report.verdict,
+            overall_assessment=report.overall_assessment,
+            strengths=report.strengths,
+            change_requests=report.change_requests,
+            applied_chapters=tuple(applied),
+            status="in_progress",
+        )
+        self.save_global_review(updated)
+        return updated
+
+    def mark_global_review_complete(self) -> GlobalReviewReport:
+        """Marks the Phase 3A global review pass as complete."""
+        report = self.load_global_review()
+        if report is None:
+            raise RuntimeError("Cannot complete global review before saving report.")
+        updated = GlobalReviewReport(
+            verdict=report.verdict,
+            overall_assessment=report.overall_assessment,
+            strengths=report.strengths,
+            change_requests=report.change_requests,
+            applied_chapters=report.applied_chapters,
+            status="complete",
+        )
+        self.save_global_review(updated)
+        return updated
 
     # --- Three-Layer Semantic Entity Resolution ---
 

@@ -14,6 +14,8 @@ generation_params:
   target_words_per_chapter: 0
   max_revision_rounds: 3
   max_minor_issues: 3
+  enable_global_review: true
+  max_global_review_chapters: 5
   front_matter:
     table_of_contents: auto
     dedication: auto

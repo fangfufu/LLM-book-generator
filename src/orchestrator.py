@@ -35,6 +35,7 @@ from src.generators import (
     plan_structure_and_publishing,
     revise_chapter,
     run_book_architect,
+    run_global_review_and_edits,
     save_summary_to_markdown,
     summarise_chapter,
     write_chapter,
@@ -58,6 +59,7 @@ from src.memory import (
 from src.models import (
     BookStructure,
     ChapterPlan,
+    GlobalReviewReport,
     CompletedChapter,
     PublishingPlan,
 )
@@ -132,6 +134,7 @@ def _emit_outputs(
     output_base_dir: pathlib.Path,
     *,
     structure: BookStructure | None = None,
+    global_review: GlobalReviewReport | None = None,
     telemetry: RunTelemetry | None = None,
 ) -> dict[str, pathlib.Path | None]:
     body_matter = _build_body_matter_dict(completed_chapters)
@@ -157,6 +160,7 @@ def _emit_outputs(
             vault_overview=vault_overview,
             chapter_breakdown=breakdown,
             book_structure=structure,
+            global_review=global_review,
             telemetry=telemetry,
         )
     else:
@@ -255,6 +259,7 @@ def assemble_from_vault(
         back_matter["about_the_author"] = None
 
     blurb = str(store.load_matter_item("blurb", "blurb") or "")
+    global_review = store.load_global_review()
     overall_summary = store.load_overall_summary_note()
     summary_path: pathlib.Path | None = None
     if overall_summary:
@@ -275,6 +280,7 @@ def assemble_from_vault(
         equation_image_dir,
         output_base_dir,
         structure=structure,
+        global_review=global_review,
         telemetry=telemetry,
     )
     emitted["summary_path"] = summary_path
@@ -730,7 +736,17 @@ def run_generation_process(
                         telemetry=telemetry,
                     )
 
-            # --- Phase 3: Structure, Publishing & Assembly ---
+            # --- Phase 3: Global Review, Structure, Publishing & Assembly ---
+            completed_chapters, _ = store.reconstruct_book_progress()
+            check_stop_requested(stop_event)
+            global_review = run_global_review_and_edits(
+                config,
+                store,
+                completed_chapters,
+                equation_image_dir=equation_image_dir,
+                telemetry=telemetry,
+                stop_event=stop_event,
+            )
             completed_chapters, _ = store.reconstruct_book_progress()
             check_stop_requested(stop_event)
             overall_summary = generate_overall_summary(
@@ -776,6 +792,10 @@ def run_generation_process(
                 book_title,
                 summary_context,
                 writing_tone,
+                overall_summary=overall_summary,
+                pub_plan=pub_plan,
+                structure=structure,
+                global_review=global_review,
                 telemetry=telemetry,
             )
 
@@ -791,6 +811,7 @@ def run_generation_process(
                 equation_image_dir,
                 output_base_dir,
                 structure=structure,
+                global_review=global_review,
                 telemetry=telemetry,
             )
             store.mark_book_complete(overall_summary, telemetry=telemetry)

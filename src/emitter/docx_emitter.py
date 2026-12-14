@@ -26,6 +26,7 @@ from src.llm.telemetry import format_telemetry_summary
 from src.models import (
     BookManuscript,
     BookStructure,
+    GlobalReviewReport,
     ManuscriptChapter,
     ManuscriptPart,
     ManuscriptSection,
@@ -545,6 +546,7 @@ def assemble_marketing_docx(
     book_form: str | None = None,
     vault_overview: str | None = None,
     book_structure: BookStructure | None = None,
+    global_review: GlobalReviewReport | None = None,
     telemetry: RunTelemetry | None = None,
 ) -> pathlib.Path | None:
     """Assembles the domain-neutral ``<Book_Title>_Marketing.docx`` pack."""
@@ -615,7 +617,31 @@ def assemble_marketing_docx(
     )
     doc.add_page_break()
 
-    # 3. Book Blueprint
+    # 3. Editorial Review (when global review was run)
+    if global_review is not None:
+        doc.add_paragraph("Editorial Review", style="Heading 1")
+        doc.add_paragraph(f"Verdict: {global_review.verdict}")
+        if global_review.applied_chapters:
+            ch_list = ", ".join(str(c) for c in global_review.applied_chapters)
+            doc.add_paragraph(f"Chapters Revised: {ch_list}")
+        if global_review.overall_assessment:
+            markdown_to_docx(
+                global_review.overall_assessment,
+                doc,
+                doc,
+                config,
+                None,
+                equation_image_dir,
+                context_label="Marketing_EditorialReview",
+                heading_offset=1,
+            )
+        if global_review.strengths:
+            doc.add_paragraph("Key Strengths", style="Heading 2")
+            for item in global_review.strengths:
+                doc.add_paragraph(f"• {item}")
+        doc.add_page_break()
+
+    # 4. Book Blueprint
     effective_bp = blueprint_text or overall_story
     if effective_bp:
         doc.add_paragraph("Book Blueprint", style="Heading 1")

@@ -12,7 +12,9 @@ import yaml
 from src.constants import (
     BACK_MATTER_KEYS,
     DEFAULT_CONTEXT_WINDOW,
+    DEFAULT_ENABLE_GLOBAL_REVIEW,
     DEFAULT_MAX_CHAPTERS,
+    DEFAULT_MAX_GLOBAL_REVIEW_CHAPTERS,
     DEFAULT_MAX_MINOR_ISSUES,
     DEFAULT_MAX_REVISION_ROUNDS,
     DEFAULT_MAX_TURNS,
@@ -168,6 +170,22 @@ def normalise_and_validate_config(
         name="generation_params.max_minor_issues",
         minimum=0,
     )
+    raw_enable_global = gen_params.get(
+        "enable_global_review", DEFAULT_ENABLE_GLOBAL_REVIEW
+    )
+    if not isinstance(raw_enable_global, bool):
+        raise ValueError(
+            "Invalid configuration value for "
+            "'generation_params.enable_global_review': expected boolean."
+        )
+    max_global_review_chapters = _require_non_negative_int(
+        gen_params.get(
+            "max_global_review_chapters",
+            DEFAULT_MAX_GLOBAL_REVIEW_CHAPTERS,
+        ),
+        name="generation_params.max_global_review_chapters",
+        minimum=0,
+    )
 
     gen_params["target_chapters"] = target_chapters
     gen_params["max_chapters"] = max_chapters
@@ -175,6 +193,8 @@ def normalise_and_validate_config(
     gen_params["target_words_per_chapter"] = target_words
     gen_params["max_revision_rounds"] = max_revision_rounds
     gen_params["max_minor_issues"] = max_minor_issues
+    gen_params["enable_global_review"] = raw_enable_global
+    gen_params["max_global_review_chapters"] = max_global_review_chapters
 
     fm_raw = gen_params.get("front_matter")
     fm_in = dict(fm_raw) if isinstance(fm_raw, Mapping) else {}

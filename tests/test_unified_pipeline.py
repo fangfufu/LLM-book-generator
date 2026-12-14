@@ -102,6 +102,8 @@ def _make_config(
     max_turns: int = 0,
     context_window: int = 16384,
     consolidation_interval: int = 0,
+    enable_global_review: bool = False,
+    max_global_review_chapters: int = 5,
     front_matter: dict[str, Any] | None = None,
     back_matter: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -121,6 +123,8 @@ def _make_config(
             "max_chapters": max_chapters,
             "target_words_per_chapter": 1000,
             "max_revision_rounds": max_revision_rounds,
+            "enable_global_review": enable_global_review,
+            "max_global_review_chapters": max_global_review_chapters,
             "front_matter": front_matter
             or {
                 "table_of_contents": True,
@@ -382,7 +386,19 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                 _text_stream("Layout finalised."),
                 _text_stream("For those who read between the lines."),
                 _text_stream("Eleanor Ash is a British thriller author."),
-                _text_stream("Whitehall conceals deeper secrets than ever imagined."),
+                _tool_call_stream(
+                    "submit_marketing_blurb",
+                    {
+                        "overall_review": (
+                            "Tight, atmospheric Cold War espionage thriller."
+                        ),
+                        "blurb": (
+                            "Whitehall conceals deeper secrets than ever imagined."
+                        ),
+                    },
+                    "rev_blurb",
+                ),
+                _text_stream("Marketing blurb submitted."),
             ]
             provider = FakeProvider(streams)
             with (
@@ -410,6 +426,10 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
             self.assertIn("work of fiction", md_text)
             self.assertNotIn("# Bibliography", md_text)
             self.assertIn("one-time pad", _read_docx_all_text(pathlib.Path(docx_path)))
+            self.assertIn(
+                "Whitehall conceals deeper secrets",
+                _read_docx_all_text(pathlib.Path(mkt_path)),
+            )
 
             telemetry = result["telemetry"]
             total_provider_calls = len(provider.calls)
@@ -614,7 +634,15 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     "- *Archivist Vane (Year 412)*. *Runic Lattices*. Citadel Press."
                 ),
                 _text_stream("Eleanor Ash studies imaginary formal systems."),
-                _text_stream("Discover the mathematics of the Citadel."),
+                _tool_call_stream(
+                    "submit_marketing_blurb",
+                    {
+                        "overall_review": "Rigorous imaginary-cosmos treatise.",
+                        "blurb": "Discover the mathematics of the Citadel.",
+                    },
+                    "rev_blurb",
+                ),
+                _text_stream("Marketing blurb submitted."),
             ]
             provider = FakeProvider(streams)
             with (
@@ -760,7 +788,12 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                 ),
                 _text_stream("Pub set."),
                 _text_stream("Author bio."),
-                _text_stream("Blurb."),
+                _tool_call_stream(
+                    "submit_marketing_blurb",
+                    {"overall_review": "Solid hybrid structure.", "blurb": "Blurb."},
+                    "rev_blurb",
+                ),
+                _text_stream("Done."),
             ]
             provider = FakeProvider(streams)
             with (
@@ -848,7 +881,12 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                 ),
                 _text_stream("Pub."),
                 _text_stream("Bio."),
-                _text_stream("Blurb."),
+                _tool_call_stream(
+                    "submit_marketing_blurb",
+                    {"overall_review": "Solid hybrid structure.", "blurb": "Blurb."},
+                    "rev_blurb",
+                ),
+                _text_stream("Done."),
             ]
             p2 = FakeProvider(streams2)
             with (
@@ -1039,7 +1077,12 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                 ),
                 _text_stream("Pub set."),
                 _text_stream("Bio."),
-                _text_stream("Blurb."),
+                _tool_call_stream(
+                    "submit_marketing_blurb",
+                    {"overall_review": "Solid hybrid structure.", "blurb": "Blurb."},
+                    "rev_blurb",
+                ),
+                _text_stream("Done."),
             ]
             p = FakeProvider(streams)
             with (
@@ -1216,7 +1259,12 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                 ),
                 _text_stream("Pub set."),
                 _text_stream("Bio."),
-                _text_stream("Blurb."),
+                _tool_call_stream(
+                    "submit_marketing_blurb",
+                    {"overall_review": "Solid hybrid structure.", "blurb": "Blurb."},
+                    "rev_blurb",
+                ),
+                _text_stream("Done."),
             ]
             p = FakeProvider(streams)
             with (
@@ -1318,6 +1366,371 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
             self.assertEqual(updated[1], orig)
         finally:
             bg.close()
+
+    def test_overall_reviewer_blurb_and_fallback(self):
+        from src.generators.publishing import generate_book_blurb
+        from src.models import RunTelemetry
+
+        cfg = _make_config(
+            self.root,
+            main_topic="Quantum Cartography",
+            book_title="Maps of the Unseen",
+            target_chapters=1,
+        )
+        bg, sg = _open_store(self.root / "vault_rev", "Quantum Cartography", cfg)
+        try:
+            sg.save_book_blueprint(
+                BookBlueprint(
+                    book_title="Maps of the Unseen",
+                    writing_tone="Evocative",
+                    book_form="novel",
+                    blueprint="A cartographer maps folded spacetime.",
+                    initial_direction="Begin at the observatory.",
+                )
+            )
+            sg.save_overall_summary_note(
+                "An astronomer charts hidden corridors in spacetime."
+            )
+            telemetry = RunTelemetry()
+            # 1) Agent inspects vault via bm_list, gets nudged once, then submits.
+            provider = FakeProvider(
+                [
+                    _tool_call_stream("bm_list", {}, "bm1"),
+                    _text_stream("I reviewed the notes."),
+                    _tool_call_stream(
+                        "submit_marketing_blurb",
+                        {
+                            "overall_review": "Rich world-building and clear stakes.",
+                            "blurb": "Chart the impossible in Maps of the Unseen.",
+                        },
+                        "sub_blurb",
+                    ),
+                    _text_stream("Done."),
+                ]
+            )
+            with patch(
+                "src.llm.api.build_model_provider",
+                return_value=(provider, "qwen4:Q8"),
+            ):
+                blurb = generate_book_blurb(
+                    cfg,
+                    sg,
+                    "Maps of the Unseen",
+                    "Ch 1: The Observatory.",
+                    "Evocative",
+                    telemetry=telemetry,
+                )
+            self.assertEqual(blurb, "Chart the impossible in Maps of the Unseen.")
+            self.assertEqual(
+                sg.load_matter_item("blurb", "blurb"),
+                "Chart the impossible in Maps of the Unseen.",
+            )
+            self.assertIn("overall_reviewer", telemetry.stages)
+
+            # 2) Subsequent call uses checkpointed blurb with zero LLM calls.
+            cached_blurb = generate_book_blurb(
+                cfg,
+                sg,
+                "Maps of the Unseen",
+                "Ch 1: The Observatory.",
+                "Evocative",
+            )
+            self.assertEqual(
+                cached_blurb, "Chart the impossible in Maps of the Unseen."
+            )
+        finally:
+            bg.close()
+
+        # 3) Plain-text fallback when model never calls submit_marketing_blurb.
+        bg2, sg2 = _open_store(self.root / "vault_rev_fb", "Fallback Topic", cfg)
+        try:
+            fb_provider = FakeProvider(
+                [
+                    _text_stream("Plain-text fallback blurb."),
+                    _text_stream("Plain-text fallback blurb."),
+                    _text_stream("Plain-text fallback blurb."),
+                ]
+            )
+            with patch(
+                "src.llm.api.build_model_provider",
+                return_value=(fb_provider, "qwen4:Q8"),
+            ):
+                fb_blurb = generate_book_blurb(
+                    cfg,
+                    sg2,
+                    "Fallback Book",
+                    "Ch 1: Summary.",
+                    "Clear",
+                )
+            self.assertEqual(fb_blurb, "Plain-text fallback blurb.")
+        finally:
+            bg2.close()
+
+    def test_global_review_revise_resync_blurb_and_marketing_docx(self):
+        from src.orchestrator import assemble_from_vault
+
+        topic = "Temporal Acoustics"
+        cfg = _make_config(
+            self.root,
+            main_topic=topic,
+            book_title="Echoes of Resonance",
+            target_chapters=1,
+            max_revision_rounds=1,
+            consolidation_interval=1,
+            enable_global_review=True,
+            max_global_review_chapters=5,
+            front_matter={
+                "table_of_contents": False,
+                "dedication": False,
+                "foreword": False,
+                "preface": False,
+                "acknowledgements": False,
+            },
+            back_matter={
+                "appendix": False,
+                "glossary": False,
+                "bibliography": False,
+                "about_the_author": False,
+            },
+        )
+        vault_dir = self.root / "vault_gr_e2e"
+        backend, store = _open_store(vault_dir, topic, cfg)
+        try:
+            ch1_draft = (
+                "Dr. Vance tuned the acoustic chamber in silence. "
+                "The brass resonator hummed at a steady frequency."
+            ) * 3
+            ch1_revised = (
+                "Dr. Vance tuned the acoustic chamber in silence, "
+                "recalling the harmonic anchor from the prelude. "
+                "The brass resonator hummed at a steady frequency."
+            ) * 3
+
+            streams = [
+                # Phase 1: Architect
+                _tool_call_stream(
+                    "define_taxonomy",
+                    {
+                        "categories": [
+                            {
+                                "folder": "concepts",
+                                "note_type": "concept",
+                                "description": "Acoustic principles.",
+                            }
+                        ]
+                    },
+                    "t1",
+                ),
+                _tool_call_stream(
+                    "save_book_blueprint",
+                    {
+                        "book_title": "Echoes of Resonance",
+                        "writing_tone": "Crisp and atmospheric",
+                        "book_form": "novella",
+                        "blueprint": "A physicist uncovers time-echoes.",
+                        "initial_direction": "Open in the acoustic chamber.",
+                    },
+                    "bp1",
+                ),
+                _text_stream("Architect ready."),
+                # Phase 2: Editorial -> Writer -> Critic -> Summary -> Memory -> Consolidation
+                _tool_call_stream(
+                    "plan_next_chapter",
+                    {
+                        "title": "The Brass Resonator",
+                        "objective": "Introduce Vance and the resonator.",
+                        "structure_mode": "continuous",
+                    },
+                    "ed1",
+                ),
+                _text_stream("Planned Ch 1."),
+                _text_stream(ch1_draft),
+                _tool_call_stream(
+                    "submit_critique",
+                    {"verdict": "approve", "overall_assessment": "Clean draft."},
+                    "c1",
+                ),
+                _text_stream("Approved."),
+                _text_stream("Vance tunes the brass resonator."),
+                _tool_call_stream(
+                    "bm_write",
+                    {
+                        "title": "Brass Resonator",
+                        "folder": "concepts",
+                        "content": "# Brass Resonator\n\nAcoustic device.",
+                    },
+                    "mem1",
+                ),
+                _text_stream("Memory updated."),
+                _text_stream("Consolidation clean."),
+                _tool_call_stream(
+                    "finish_book",
+                    {"closing_rationale": "Arc complete."},
+                    "ed_fin",
+                ),
+                _text_stream("Finished."),
+                # Phase 3A: Global Reviewer requests targeted edit on Chapter 1
+                _tool_call_stream(
+                    "submit_global_review",
+                    {
+                        "verdict": "revise",
+                        "overall_assessment": (
+                            "Cohesive novella; add a harmonic anchor callback "
+                            "in Chapter 1."
+                        ),
+                        "strengths": [
+                            "Atmospheric prose",
+                            "Focused scientific premise",
+                        ],
+                        "change_requests": [
+                            {
+                                "chapter_num": 1,
+                                "category": "coherence",
+                                "description": "Mention the harmonic anchor.",
+                                "suggestion": "Weave in the harmonic anchor.",
+                            }
+                        ],
+                    },
+                    "gr1",
+                ),
+                _text_stream("Global review submitted."),
+                # Phase 3A Targeted Revision -> Refresh Summary -> Memory -> Consolidation
+                _text_stream(ch1_revised),
+                _text_stream("Vance tunes the resonator with harmonic anchor."),
+                _text_stream("Memory resynced."),
+                _text_stream("Post-review consolidation clean."),
+                # Phase 3B/3C: Overall Summary -> Structure/Pub -> About Author -> Blurb
+                _text_stream("A physicist discovers resonant echoes in time."),
+                _tool_call_stream("set_book_structure", {"use_parts": False}, "st"),
+                _tool_call_stream(
+                    "set_publishing_plan",
+                    {
+                        "copyright_mode": "fiction",
+                        "include_table_of_contents": False,
+                        "include_about_the_author": False,
+                    },
+                    "pp",
+                ),
+                _text_stream("Pub set."),
+                _text_stream("Eleanor Ash writes speculative fiction."),
+                _tool_call_stream(
+                    "submit_marketing_blurb",
+                    {
+                        "overall_review": "Polished and resonant novella.",
+                        "blurb": "Hear the past answer back in Echoes of Resonance.",
+                    },
+                    "blurb1",
+                ),
+                _text_stream("Blurb submitted."),
+            ]
+            provider = FakeProvider(streams)
+            with (
+                patch("src.orchestrator.verify_provider_connection"),
+                patch(
+                    "src.llm.api.build_model_provider",
+                    return_value=(provider, "qwen4:Q8"),
+                ),
+            ):
+                result = run_generation_process(config_override=cfg, memory_store=store)
+
+            self.assertEqual(result["status"], "complete")
+            self.assertEqual(len(provider.calls), len(streams))
+            self.assertIn("global_reviewer", result["telemetry"].stages)
+            self.assertIn("overall_reviewer", result["telemetry"].stages)
+
+            # Verify Chapter 1 prose & summary were updated by global review
+            md_text = pathlib.Path(result["markdown_path"]).read_text(encoding="utf-8")
+            self.assertIn("harmonic anchor", md_text)
+            gr_saved = store.load_global_review()
+            assert gr_saved is not None
+            self.assertEqual(gr_saved.status, "complete")
+            self.assertEqual(gr_saved.applied_chapters, (1,))
+
+            # Verify Marketing DOCX has BOTH Editorial Review and Book Blurb
+            mkt_text = _read_docx_all_text(pathlib.Path(result["marketing_docx_path"]))
+            self.assertIn("Editorial Review", mkt_text)
+            self.assertIn("Atmospheric prose", mkt_text)
+            self.assertIn("Chapters Revised: 1", mkt_text)
+            self.assertIn("Hear the past answer back in Echoes of Resonance.", mkt_text)
+
+            # Zero-LLM assemble_from_vault() preserves Editorial Review & Blurb
+            reassembled = assemble_from_vault(
+                cfg,
+                store,
+                self.root / "reassembled",
+                self.root / "eq_reassembled",
+            )
+            mkt_re = _read_docx_all_text(
+                pathlib.Path(reassembled["marketing_docx_path"])
+            )
+            self.assertIn("Editorial Review", mkt_re)
+            self.assertIn("Hear the past answer back in Echoes of Resonance.", mkt_re)
+        finally:
+            backend.close()
+
+    def test_global_review_pause_and_resume(self):
+        from src.generators.global_reviewer import run_global_review_and_edits
+        from src.models import GlobalReviewChangeRequest, GlobalReviewReport
+
+        cfg = _make_config(
+            self.root,
+            main_topic="Resume Review",
+            book_title="Resume Review Book",
+            target_chapters=2,
+            enable_global_review=True,
+            max_global_review_chapters=5,
+        )
+        backend, store = _open_store(
+            self.root / "vault_gr_resume", "Resume Review", cfg
+        )
+        try:
+            p1 = ChapterPlan(chapter_num=1, title="One", objective="First.")
+            p2 = ChapterPlan(chapter_num=2, title="Two", objective="Second.")
+            store.save_chapter_plan(p1)
+            store.save_chapter_prose(1, "One", "Chapter one original text. " * 5)
+            store.save_chapter_summary(1, "One", "Summary one.")
+            store.save_chapter_plan(p2)
+            store.save_chapter_prose(2, "Two", "Chapter two original text. " * 5)
+            store.save_chapter_summary(2, "Two", "Summary two.")
+
+            # Simulate crash after Chapter 1 was already applied
+            store.save_global_review(
+                GlobalReviewReport(
+                    verdict="revise",
+                    overall_assessment="Tighten both chapters.",
+                    change_requests=(
+                        GlobalReviewChangeRequest(chapter_num=1, description="Fix 1."),
+                        GlobalReviewChangeRequest(chapter_num=2, description="Fix 2."),
+                    ),
+                    applied_chapters=(1,),
+                    status="in_progress",
+                )
+            )
+            completed, _ = store.reconstruct_book_progress()
+            # Only Chapter 2 revision + summary + memory update should run
+            provider = FakeProvider(
+                [
+                    _text_stream("Chapter two revised text. " * 5),
+                    _text_stream("Updated summary two."),
+                    _text_stream("Memory updated."),
+                ]
+            )
+            with patch(
+                "src.llm.api.build_model_provider",
+                return_value=(provider, "qwen4:Q8"),
+            ):
+                final_report = run_global_review_and_edits(
+                    cfg,
+                    store,
+                    completed,
+                    equation_image_dir=self.root / "eq_resume",
+                )
+            assert final_report is not None
+            self.assertEqual(final_report.status, "complete")
+            self.assertEqual(final_report.applied_chapters, (1, 2))
+            self.assertEqual(len(provider.calls), 3)
+        finally:
+            backend.close()
 
 
 if __name__ == "__main__":

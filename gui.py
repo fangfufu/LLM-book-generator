@@ -191,6 +191,16 @@ class MainWindow(QMainWindow):
         quality_row.addWidget(gen_w["max_minor_issues"])
         layout.addRow("Length & Critique:", quality_row)
 
+        global_row = QHBoxLayout()
+        gen_w["enable_global_review"] = QCheckBox("Enable Global Review")
+        gen_w["enable_global_review"].setChecked(True)
+        gen_w["max_global_review_chapters"] = QSpinBox()
+        gen_w["max_global_review_chapters"].setRange(0, 60)
+        global_row.addWidget(gen_w["enable_global_review"])
+        global_row.addWidget(QLabel("Max Chapters to Edit:"))
+        global_row.addWidget(gen_w["max_global_review_chapters"])
+        layout.addRow("Global Review:", global_row)
+
         fm_group = QGroupBox("Front Matter (auto / include / exclude)")
         fm_layout = QFormLayout(fm_group)
         gen_w["front_matter"] = {}
@@ -522,9 +532,13 @@ class MainWindow(QMainWindow):
             "target_words_per_chapter",
             "max_revision_rounds",
             "max_minor_issues",
+            "max_global_review_chapters",
         ):
             if gen_params.get(key) is not None:
                 gen_w[key].setValue(int(gen_params[key]))
+        gen_w["enable_global_review"].setChecked(
+            bool(gen_params.get("enable_global_review", True))
+        )
 
         fm_cfg = gen_params.get("front_matter", {})
         for key, combo in gen_w["front_matter"].items():
@@ -629,6 +643,8 @@ class MainWindow(QMainWindow):
             "target_words_per_chapter": gen_w["target_words_per_chapter"].value(),
             "max_revision_rounds": gen_w["max_revision_rounds"].value(),
             "max_minor_issues": gen_w["max_minor_issues"].value(),
+            "enable_global_review": gen_w["enable_global_review"].isChecked(),
+            "max_global_review_chapters": gen_w["max_global_review_chapters"].value(),
             "front_matter": {
                 k: _combo_text_to_config_val(c.currentText())
                 for k, c in gen_w["front_matter"].items()

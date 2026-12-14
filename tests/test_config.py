@@ -122,6 +122,25 @@ class TestConfigNormalisation(unittest.TestCase):
                 loaded["generation_params"]["back_matter"]["glossary"],
                 True,
             )
+            self.assertIs(loaded["generation_params"]["enable_global_review"], True)
+            self.assertEqual(
+                loaded["generation_params"]["max_global_review_chapters"], 5
+            )
+
+    def test_global_review_config_validation(self):
+        cfg_bad_bool = {
+            "generation_params": {"enable_global_review": "yes"},
+            "api_settings": {"provider": "llama_cpp"},
+        }
+        with self.assertRaises(ValueError):
+            normalise_and_validate_config(cfg_bad_bool)
+
+        cfg_bad_cap = {
+            "generation_params": {"max_global_review_chapters": -1},
+            "api_settings": {"provider": "llama_cpp"},
+        }
+        with self.assertRaises(ValueError):
+            normalise_and_validate_config(cfg_bad_cap)
 
 
 if __name__ == "__main__":

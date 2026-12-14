@@ -14,7 +14,9 @@ KNOWN_TELEMETRY_STAGES: tuple[str, ...] = (
     "summary",
     "continuity",
     "consolidation",
+    "global_reviewer",
     "publishing",
+    "overall_reviewer",
 )
 
 

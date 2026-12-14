@@ -24,6 +24,7 @@ UniverseRelation = Literal[
 ]
 CopyrightMode = Literal["fiction", "non_fiction", "hybrid"]
 MatterToggle = Literal["auto", True, False]
+GlobalReviewStatus = Literal["pending", "in_progress", "complete"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +83,29 @@ class ChapterCritique:
     issues: tuple[CritiqueIssue, ...] = ()
     latex_errors: tuple[str, ...] = ()
     auto_approved_minor_only: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class GlobalReviewChangeRequest:
+    """Targeted post-generation revision request for one chapter."""
+
+    chapter_num: int
+    affected_sections: tuple[str, ...] = ()
+    category: str = "coherence"
+    description: str = ""
+    suggestion: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class GlobalReviewReport:
+    """Persisted Phase 3A global manuscript review and edit progress."""
+
+    verdict: CritiqueVerdict
+    overall_assessment: str
+    strengths: tuple[str, ...] = ()
+    change_requests: tuple[GlobalReviewChangeRequest, ...] = ()
+    applied_chapters: tuple[int, ...] = ()
+    status: GlobalReviewStatus = "pending"
 
 
 @dataclass(frozen=True, slots=True)

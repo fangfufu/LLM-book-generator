@@ -14,6 +14,7 @@ from src.generators.common import (
 )
 from src.generators.critic import critique_chapter, run_pre_critique_latex_check
 from src.generators.editorial import decide_next_step
+from src.generators.global_reviewer import run_global_review_and_edits
 from src.generators.publishing import (
     generate_back_matter,
     generate_book_blurb,
@@ -40,6 +41,7 @@ __all__ = [
     "plan_structure_and_publishing",
     "revise_chapter",
     "run_book_architect",
+    "run_global_review_and_edits",
     "run_pre_critique_latex_check",
     "save_summary_to_markdown",
     "strip_leading_heading",

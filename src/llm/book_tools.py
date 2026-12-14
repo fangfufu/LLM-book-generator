@@ -23,6 +23,9 @@ from src.models import (
     CritiqueIssue,
     CritiqueSeverity,
     CritiqueVerdict,
+    GlobalReviewChangeRequest,
+    GlobalReviewReport,
+    GlobalReviewStatus,
     PartPlan,
     PublishingPlan,
     SectionPlan,
@@ -1068,3 +1071,218 @@ def create_publishing_tools(
     )
 
     return [structure_tool, pub_tool], state
+
+
+# ---------------------------------------------------------------------------
+# Phase 3C: Post-Generation Overall Reviewer Tools
+# ---------------------------------------------------------------------------
+
+
+def create_overall_reviewer_tools() -> tuple[list[AgentTool], dict[str, Any]]:
+    """Creates ``submit_marketing_blurb`` for the post-generation reviewer."""
+    state: dict[str, Any] = {"overall_review": "", "blurb": None}
+
+    async def _submit_marketing_blurb(
+        _call_id: str,
+        arguments: Mapping[str, JSONValue],
+        _signal: Any = None,
+        _on_update: Any = None,
+    ) -> AgentToolResult:
+        blurb = str(arguments.get("blurb") or "").strip()
+        if not blurb:
+            return _tool_error("submit_marketing_blurb requires non-empty 'blurb'.")
+        review = str(arguments.get("overall_review") or "").strip()
+        state["overall_review"] = review
+        state["blurb"] = blurb
+        return _tool_text("Marketing blurb recorded.")
+
+    blurb_tool = AgentTool(
+        name="submit_marketing_blurb",
+        label="Submit Marketing Blurb",
+        description=(
+            "Submit the post-generation overall review notes and polished "
+            "marketing blurb for the completed book."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "overall_review": {
+                    "type": "string",
+                    "description": (
+                        "Concise editorial review of the completed book: "
+                        "central hook, core arc or argument, standout "
+                        "strengths, and target readership."
+                    ),
+                },
+                "blurb": {
+                    "type": "string",
+                    "description": (
+                        "Compelling, spoiler-free marketing blurb / jacket "
+                        "copy ready for the marketing pack."
+                    ),
+                },
+            },
+            "required": ["blurb"],
+        },
+        execute_fn=_submit_marketing_blurb,
+        execution_mode="sequential",
+    )
+
+    return [blurb_tool], state
+
+
+# ---------------------------------------------------------------------------
+# Phase 3A: Global Manuscript Reviewer Tools
+# ---------------------------------------------------------------------------
+
+
+def create_global_review_tools(
+    *,
+    chapter_nums: Sequence[int],
+    max_chapters_to_edit: int = 5,
+) -> tuple[list[AgentTool], dict[str, Any]]:
+    """Creates ``submit_global_review`` for Phase 3A global manuscript review."""
+    state: dict[str, Any] = {"report": None}
+    valid_chapters = {int(num) for num in chapter_nums}
+    cap = max(0, int(max_chapters_to_edit))
+
+    async def _submit_global_review(
+        _call_id: str,
+        arguments: Mapping[str, JSONValue],
+        _signal: Any = None,
+        _on_update: Any = None,
+    ) -> AgentToolResult:
+        raw_verdict = str(arguments.get("verdict") or "").strip().lower()
+        if raw_verdict not in ("approve", "revise"):
+            return _tool_error("verdict must be 'approve' or 'revise'.")
+        assessment = str(arguments.get("overall_assessment") or "").strip()
+        if not assessment:
+            return _tool_error(
+                "submit_global_review requires non-empty 'overall_assessment'."
+            )
+
+        strengths = tuple(_as_str_list(arguments.get("strengths")))
+        requests: list[GlobalReviewChangeRequest] = []
+        raw_reqs = arguments.get("change_requests")
+        if isinstance(raw_reqs, list):
+            for entry in raw_reqs:
+                if not isinstance(entry, Mapping):
+                    continue
+                try:
+                    ch_num = int(entry.get("chapter_num") or 0)
+                except (TypeError, ValueError):
+                    return _tool_error(
+                        "Each change_request requires an integer 'chapter_num'."
+                    )
+                if ch_num not in valid_chapters:
+                    return _tool_error(
+                        f"change_request references unknown chapter_num={ch_num}."
+                    )
+                desc = str(entry.get("description") or "").strip()
+                if not desc:
+                    continue
+                requests.append(
+                    GlobalReviewChangeRequest(
+                        chapter_num=ch_num,
+                        affected_sections=tuple(
+                            _as_str_list(entry.get("affected_sections"))
+                        ),
+                        category=str(entry.get("category") or "coherence").strip(),
+                        description=desc,
+                        suggestion=str(entry.get("suggestion") or "").strip(),
+                    )
+                )
+
+        if cap == 0:
+            requests = []
+        elif requests:
+            kept_chapters: list[int] = []
+            trimmed: list[GlobalReviewChangeRequest] = []
+            for req in requests:
+                if req.chapter_num not in kept_chapters:
+                    if len(kept_chapters) >= cap:
+                        continue
+                    kept_chapters.append(req.chapter_num)
+                trimmed.append(req)
+            requests = trimmed
+
+        verdict: CritiqueVerdict = cast(CritiqueVerdict, raw_verdict)
+        if verdict == "revise" and not requests:
+            verdict = "approve"
+        elif verdict == "approve" and requests:
+            requests = []
+
+        status: GlobalReviewStatus = (
+            "in_progress" if verdict == "revise" else "complete"
+        )
+        report = GlobalReviewReport(
+            verdict=verdict,
+            overall_assessment=assessment,
+            strengths=strengths,
+            change_requests=tuple(requests),
+            applied_chapters=(),
+            status=status,
+        )
+        state["report"] = report
+        distinct_chs = sorted({r.chapter_num for r in requests})
+        return _tool_text(
+            f"Global review recorded: verdict={verdict}, "
+            f"requests={len(requests)}, chapters={distinct_chs}."
+        )
+
+    review_tool = AgentTool(
+        name="submit_global_review",
+        label="Submit Global Review",
+        description=(
+            "Submit the post-generation global manuscript review, strengths, "
+            "and optional targeted change requests."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "verdict": {
+                    "type": "string",
+                    "enum": ["approve", "revise"],
+                },
+                "overall_assessment": {
+                    "type": "string",
+                    "description": (
+                        "Book-wide editorial assessment covering narrative or "
+                        "technical coherence, opening-to-ending alignment, "
+                        "pacing, and terminology consistency."
+                    ),
+                },
+                "strengths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Notable strengths of the finished book.",
+                },
+                "change_requests": {
+                    "type": "array",
+                    "description": (
+                        "Targeted harmonising edit requests (omit or leave "
+                        "empty when verdict='approve')."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "chapter_num": {"type": "integer"},
+                            "affected_sections": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "category": {"type": "string"},
+                            "description": {"type": "string"},
+                            "suggestion": {"type": "string"},
+                        },
+                        "required": ["chapter_num", "description"],
+                    },
+                },
+            },
+            "required": ["verdict", "overall_assessment"],
+        },
+        execute_fn=_submit_global_review,
+        execution_mode="sequential",
+    )
+
+    return [review_tool], state

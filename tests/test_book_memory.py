@@ -720,6 +720,56 @@ class TestContinuityAndSchemaHelpers(unittest.TestCase):
             cleaned["properties"]["target"]["description"], "Resolved ref."
         )
 
+    def test_global_review_checkpoint_roundtrip_and_protection(self):
+        from src.models import GlobalReviewChangeRequest, GlobalReviewReport
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = pathlib.Path(tmp) / "vault"
+            backend = FakeMemoryBackend(vault, book_slug="gr_book_12345678")
+            backend.start()
+            try:
+                store = BookMemoryStore(backend, "Global Review Book")
+                self.assertTrue(
+                    store.is_protected_lifecycle_path(store.global_review_path)
+                )
+
+                report = GlobalReviewReport(
+                    verdict="revise",
+                    overall_assessment="Strong arc; polish Chapter 1.",
+                    strengths=("Consistent voice", "Clear examples"),
+                    change_requests=(
+                        GlobalReviewChangeRequest(
+                            chapter_num=1,
+                            affected_sections=("Opening",),
+                            category="coherence",
+                            description="Foreshadow finale.",
+                            suggestion="Add one sentence at end.",
+                        ),
+                    ),
+                    applied_chapters=(),
+                    status="in_progress",
+                )
+                store.save_global_review(report)
+                loaded = store.load_global_review()
+                assert loaded is not None
+                self.assertEqual(loaded.verdict, "revise")
+                self.assertEqual(loaded.status, "in_progress")
+                self.assertEqual(
+                    loaded.strengths, ("Consistent voice", "Clear examples")
+                )
+                self.assertEqual(len(loaded.change_requests), 1)
+                self.assertEqual(loaded.change_requests[0].chapter_num, 1)
+
+                progressed = store.mark_global_review_chapter_applied(1)
+                self.assertEqual(progressed.applied_chapters, (1,))
+                self.assertEqual(progressed.status, "in_progress")
+
+                done = store.mark_global_review_complete()
+                self.assertEqual(done.status, "complete")
+                self.assertEqual(done.applied_chapters, (1,))
+            finally:
+                backend.close()
+
 
 if __name__ == "__main__":
     unittest.main()

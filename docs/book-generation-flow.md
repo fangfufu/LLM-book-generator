@@ -106,15 +106,23 @@ Write tools enforce two additional non-bypassable invariants:
 - `is_protected_lifecycle_path()` blocks raw `bm_write`/`bm_edit` mutations of
   internal book lifecycle files managed by dedicated tools.
 
-## Phase 3: Structure, Publishing & Resumption
+## Phase 3: Global Review, Structure, Publishing & Resumption
 
-- **`plan_structure_and_publishing` (Stage 3A)**: Decides whether chapters gain
+- **`run_global_review_and_edits` (Stage 3A)**: When `enable_global_review` is
+  enabled, inspects the finished manuscript via read-only `bm_*` tools and
+  commits a `GlobalReviewReport` (`submit_global_review`). If
+  `verdict="revise"`, applies capped targeted revisions via `revise_chapter()`
+  (with LaTeX checks), refreshes chapter summaries, updates Basic Memory, and
+  runs consolidation before Phase 3B begins.
+- **`plan_structure_and_publishing` (Stage 3B)**: Decides whether chapters gain
   named Parts/Acts (`set_book_structure`), harmonises chapter titles, sets
   `copyright_mode` (`fiction`, `non_fiction`, `hybrid`), and resolves `"auto"`
   front/back matter toggles while strictly honouring user `true`/`false`
   overrides (`set_publishing_plan`).
-- **Matter & Emission (Stage 3B)**: Checkpoints each front/back matter asset in
-  `publishing/` and builds `.docx`, `_Marketing.docx`, `.md`, and `_Summary.md`.
+- **Matter, Post-Review Blurb & Emission (Stage 3C)**: Checkpoints each
+  front/back matter asset and the post-review marketing blurb in `publishing/`,
+  and builds `.docx`, `_Marketing.docx` (including both the **Book Blurb** and
+  **Editorial Review**), `.md`, and `_Summary.md`.
 - **Crash/Pause Resumption & Re-run Guard**:
   - `reconstruct_book_progress()` resumes from exact stage (`planned`,
     `drafted`, `revising`, `reviewed`, or individual `section` unit).

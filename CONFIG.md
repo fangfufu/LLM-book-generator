@@ -10,23 +10,25 @@ and `book_instructions`.
 
 ## 1. Top-Level & Generation Parameters (`generation_params`)
 
-| Key                        | Type / Default                      | Behaviour                                                                                                            |
-| -------------------------- | ----------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `output_dir`               | string / `"output/generated_books"` | Base directory for `.docx`, `_Marketing.docx`, `.md`, and `_Summary.md`.                                             |
-| `author_name`              | string / `""`                       | Pen/author name. Auto-generated when blank.                                                                          |
-| `author_gender`            | string / `""`                       | Used to tailor "About the Author" prose (`male`, `female`, `other`). Inferred when blank.                            |
-| `main_topic`               | string / `""`                       | Core premise or subject. If blank with one in-progress book in `memory_dir`, auto-resumes; otherwise auto-generated. |
-| `book_instructions`        | string / `""`                       | Freeform guidance for genre, audience, formatting, Parts, or shared-universe role (for example prequel/sequel).      |
-| `book_title`               | string / `""`                       | Fixed title constraint. Blank lets the Architect choose the title.                                                   |
-| `book_subtitle`            | string / `""`                       | Fixed subtitle constraint. Blank lets Stage 3A choose the subtitle.                                                  |
-| `setting`                  | string / `""`                       | World, era, or disciplinary context. Blank lets the Architect determine it.                                          |
-| `writing_tone`             | string / `""`                       | Prose style/register. Blank lets the Architect tailor the tone.                                                      |
-| `random_topic_seed`        | string / `""`                       | Optional keyword biasing auto-topic generation when `main_topic` is blank.                                           |
-| `target_chapters`          | int >= 0 / `0`                      | Soft chapter target (`0` lets the Editorial Director pace open-endedly).                                             |
-| `max_chapters`             | int >= 1 / `60`                     | Hard safety ceiling (`effective_max_chapters = max(target_chapters, max_chapters)`).                                 |
-| `target_words_per_chapter` | int >= 0 / `2000`                   | Soft per-chapter word budget (`0` lets the agent pace freely).                                                       |
-| `max_revision_rounds`      | int >= 0 / `3`                      | Maximum Critic-driven revision passes per chapter (`0` skips Critique).                                              |
-| `max_minor_issues`         | int >= 0 / `3`                      | Maximum acceptable minor review points before revision is required.                                                  |
+| Key                          | Type / Default                      | Behaviour                                                                                                            |
+| ---------------------------- | ----------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `output_dir`                 | string / `"output/generated_books"` | Base directory for `.docx`, `_Marketing.docx`, `.md`, and `_Summary.md`.                                             |
+| `author_name`                | string / `""`                       | Pen/author name. Auto-generated when blank.                                                                          |
+| `author_gender`              | string / `""`                       | Used to tailor "About the Author" prose (`male`, `female`, `other`). Inferred when blank.                            |
+| `main_topic`                 | string / `""`                       | Core premise or subject. If blank with one in-progress book in `memory_dir`, auto-resumes; otherwise auto-generated. |
+| `book_instructions`          | string / `""`                       | Freeform guidance for genre, audience, formatting, Parts, or shared-universe role (for example prequel/sequel).      |
+| `book_title`                 | string / `""`                       | Fixed title constraint. Blank lets the Architect choose the title.                                                   |
+| `book_subtitle`              | string / `""`                       | Fixed subtitle constraint. Blank lets Stage 3A choose the subtitle.                                                  |
+| `setting`                    | string / `""`                       | World, era, or disciplinary context. Blank lets the Architect determine it.                                          |
+| `writing_tone`               | string / `""`                       | Prose style/register. Blank lets the Architect tailor the tone.                                                      |
+| `random_topic_seed`          | string / `""`                       | Optional keyword biasing auto-topic generation when `main_topic` is blank.                                           |
+| `target_chapters`            | int >= 0 / `0`                      | Soft chapter target (`0` lets the Editorial Director pace open-endedly).                                             |
+| `max_chapters`               | int >= 1 / `60`                     | Hard safety ceiling (`effective_max_chapters = max(target_chapters, max_chapters)`).                                 |
+| `target_words_per_chapter`   | int >= 0 / `2000`                   | Soft per-chapter word budget (`0` lets the agent pace freely).                                                       |
+| `max_revision_rounds`        | int >= 0 / `3`                      | Maximum Critic-driven revision passes per chapter (`0` skips Critique).                                              |
+| `max_minor_issues`           | int >= 0 / `3`                      | Maximum acceptable minor review points before revision is required.                                                  |
+| `enable_global_review`       | bool / `true`                       | Run post-generation Global Manuscript Review before summary, publishing, and marketing blurb.                        |
+| `max_global_review_chapters` | int >= 0 / `5`                      | Maximum distinct chapters revised during Global Review (`0` runs review-only without prose edits).                   |
 
 ### Tri-State Matter Controls (`front_matter` & `back_matter`)
 

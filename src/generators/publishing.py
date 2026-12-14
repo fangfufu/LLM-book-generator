@@ -14,13 +14,17 @@ from src.generators.common import (
     strip_leading_heading,
 )
 from src.llm.api import call_llm_api
-from src.llm.book_tools import create_publishing_tools
+from src.llm.book_tools import (
+    create_overall_reviewer_tools,
+    create_publishing_tools,
+)
 from src.llm.memory_tools import create_memory_read_tools
 from src.memory.book_memory import BookMemoryStore
 from src.models import (
     BookStructure,
     CompletedChapter,
     CopyrightMode,
+    GlobalReviewReport,
     PublishingPlan,
     RunTelemetry,
 )
@@ -570,35 +574,135 @@ def generate_book_blurb(
     summary_context: str,
     writing_tone: str,
     *,
+    overall_summary: str | None = None,
+    pub_plan: PublishingPlan | None = None,
+    structure: BookStructure | None = None,
+    global_review: GlobalReviewReport | None = None,
     telemetry: RunTelemetry | None = None,
 ) -> str:
-    """Generates or loads checkpointed marketing blurb."""
+    """
+    Runs the post-generation Overall Reviewer to inspect the completed book
+    and write a checkpointed marketing blurb.
+    """
     cached = store.load_matter_item("blurb", "blurb")
     if cached:
         return str(cached)
 
+    logging.info(
+        "Phase 3C: Running Overall Reviewer post-generation for marketing blurb..."
+    )
     gen_params = config.get("generation_params", {})
     main_topic = str(gen_params.get("main_topic") or "")
     setting = str(gen_params.get("setting") or "")
+    blueprint = store.load_book_blueprint()
+    book_form = blueprint.book_form if blueprint else "book"
+    effective_pub_plan = pub_plan or store.load_publishing_plan()
+    subtitle = (effective_pub_plan.book_subtitle if effective_pub_plan else "") or str(
+        gen_params.get("book_subtitle") or ""
+    )
+    effective_summary = (
+        overall_summary or store.load_overall_summary_note() or ""
+    ).strip()
+    vault_overview = store.build_vault_overview()
+    effective_structure = structure or store.load_book_structure()
+    effective_review = global_review or store.load_global_review()
+
+    read_tools = create_memory_read_tools(store)
+    reviewer_tools, reviewer_state = create_overall_reviewer_tools()
+
+    def _completion_check() -> str | None:
+        if not reviewer_state.get("blurb"):
+            return (
+                "You have not called `submit_marketing_blurb` yet. Call "
+                "`submit_marketing_blurb` with your overall review notes and "
+                "final marketing blurb."
+            )
+        return None
+
+    parts_info = ""
+    if (
+        effective_structure
+        and effective_structure.use_parts
+        and effective_structure.parts
+    ):
+        parts_info = "\nParts:\n" + "\n".join(
+            f"- {p.title} (Chapters {p.start_chapter}-{p.end_chapter})"
+            for p in effective_structure.parts
+        )
+
+    review_block = ""
+    if effective_review is not None:
+        strengths_lines = (
+            "\n".join(f"- {s}" for s in effective_review.strengths)
+            if effective_review.strengths
+            else "(None listed)"
+        )
+        review_block = (
+            f"\n--- Post-Edit Global Editorial Review ---\n"
+            f"Assessment: {effective_review.overall_assessment}\n"
+            f"Key Strengths:\n{strengths_lines}\n"
+        )
+
     prompt = (
-        f"Write a compelling marketing blurb for '{book_title}' "
-        f"(topic: {main_topic}; setting: {setting}).\n\n"
-        f"{summary_context}\n\n"
-        f"Maintain a tone that is {writing_tone}, adapted for engaging "
-        "jacket copy. Output *only* the blurb text.\n"
+        f"You are the post-generation **Overall Reviewer** for the completed "
+        f"{book_form} '{book_title}'"
+        f"{f' ({subtitle})' if subtitle else ''}.\n"
+        f"- Main Topic: {main_topic}\n"
+        f"- Setting: {setting}\n"
+        f"- Writing Tone: {writing_tone}\n"
+        f"{parts_info}\n\n"
+        f"--- Overall Summary ---\n"
+        f"{effective_summary or '(Not provided)'}\n\n"
+        f"{review_block}\n"
+        f"--- Chapter Summaries ---\n"
+        f"{summary_context or '(None)'}\n\n"
+        f"--- Knowledge Graph Overview ---\n"
+        f"{vault_overview or '(None)'}\n\n"
+        "YOUR TASKS:\n"
+        "1. Review the completed book as a whole. You may inspect chapters, "
+        "characters, concepts, or the blueprint via `bm_list`, `bm_search`, "
+        "`bm_read`, and `bm_context` to ground your review in accurate, "
+        "concrete details.\n"
+        "2. Synthesise a concise `overall_review` covering the central hook, "
+        "thematic or technical arc, standout strengths, and target readership.\n"
+        "3. Write a compelling, spoiler-free marketing `blurb` adapted for "
+        f"engaging jacket copy in a {writing_tone} tone.\n"
+        "4. Submit your work by calling `submit_marketing_blurb`.\n"
         f"{get_language_directive(config)}"
     )
+    system_prompt = (
+        "You are a discerning post-generation Overall Reviewer who reads the "
+        "completed book via Basic Memory tools and crafts compelling, "
+        "spoiler-free marketing blurbs. Always submit via "
+        "`submit_marketing_blurb`."
+    )
+
     res = call_llm_api(
         prompt,
         config,
+        system_prompt=system_prompt,
+        tools=read_tools + reviewer_tools,
         use_cache=False,
+        completion_check=_completion_check,
+        max_nudges=2,
         telemetry=telemetry,
-        stage="publishing",
+        stage="overall_reviewer",
     )
+
+    if reviewer_state.get("overall_review"):
+        logging.info(
+            "Overall Reviewer assessment: %s",
+            reviewer_state["overall_review"],
+        )
+
     blurb = (
-        res.strip()
-        if res and res.strip()
-        else f"Placeholder blurb for book '{book_title}'."
+        str(reviewer_state["blurb"]).strip()
+        if reviewer_state.get("blurb")
+        else (
+            res.strip()
+            if res and res.strip()
+            else f"Placeholder blurb for book '{book_title}'."
+        )
     )
     store.save_matter_item("blurb", "blurb", blurb)
     return blurb

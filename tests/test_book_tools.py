@@ -12,6 +12,8 @@ from src.llm.book_tools import (
     create_architect_tools,
     create_critic_tools,
     create_editorial_tools,
+    create_global_review_tools,
+    create_overall_reviewer_tools,
     create_publishing_tools,
 )
 from src.memory.backend import FakeMemoryBackend
@@ -441,6 +443,96 @@ class TestBookTools(unittest.TestCase):
         self.assertIs(pub.include_dedication, False)
         self.assertIs(pub.include_bibliography, True)
         self.assertEqual(pub.appendix_subsections, ("Notation", "Proofs"))
+
+    def test_overall_reviewer_tools_schema_and_validation(self):
+        tools, state = create_overall_reviewer_tools()
+        self.assertEqual(len(tools), 1)
+        tool = tools[0]
+        self.assertEqual(tool.name, "submit_marketing_blurb")
+        self.assertFalse(_has_forbidden_schema_keys(tool.parameters))
+
+        err = self._run(tool, {"overall_review": "Strong arc.", "blurb": "  "})
+        self.assertIn("Error:", err)
+        self.assertIsNone(state["blurb"])
+
+        ok = self._run(
+            tool,
+            {
+                "overall_review": "Compelling mystery with tight pacing.",
+                "blurb": "A gripping tale of hidden truth.",
+            },
+        )
+        self.assertIn("recorded", ok)
+        self.assertEqual(
+            state["overall_review"], "Compelling mystery with tight pacing."
+        )
+        self.assertEqual(state["blurb"], "A gripping tale of hidden truth.")
+
+    def test_global_review_tools_schema_and_validation(self):
+        tools, state = create_global_review_tools(
+            chapter_nums=[1, 2, 3],
+            max_chapters_to_edit=1,
+        )
+        self.assertEqual(len(tools), 1)
+        tool = tools[0]
+        self.assertEqual(tool.name, "submit_global_review")
+        self.assertFalse(_has_forbidden_schema_keys(tool.parameters))
+
+        # Unknown chapter rejected
+        err = self._run(
+            tool,
+            {
+                "verdict": "revise",
+                "overall_assessment": "Check ch 99.",
+                "change_requests": [{"chapter_num": 99, "description": "Fix"}],
+            },
+        )
+        self.assertIn("unknown chapter_num=99", err)
+        self.assertIsNone(state["report"])
+
+        # Cap=1 trims requests for a 2nd distinct chapter
+        ok = self._run(
+            tool,
+            {
+                "verdict": "revise",
+                "overall_assessment": "Good overall, tighten Ch 1.",
+                "strengths": ["Clear structure"],
+                "change_requests": [
+                    {
+                        "chapter_num": 1,
+                        "affected_sections": ["Intro"],
+                        "category": "coherence",
+                        "description": "Clarify thesis.",
+                    },
+                    {
+                        "chapter_num": 2,
+                        "description": "Trim repetition.",
+                    },
+                ],
+            },
+        )
+        self.assertIn("chapters=[1]", ok)
+        report = state["report"]
+        self.assertEqual(report.verdict, "revise")
+        self.assertEqual(len(report.change_requests), 1)
+        self.assertEqual(report.change_requests[0].chapter_num, 1)
+
+        # Read-only mode (cap=0) forces approve and drops change_requests
+        ro_tools, ro_state = create_global_review_tools(
+            chapter_nums=[1, 2],
+            max_chapters_to_edit=0,
+        )
+        self._run(
+            ro_tools[0],
+            {
+                "verdict": "revise",
+                "overall_assessment": "Review only.",
+                "change_requests": [{"chapter_num": 1, "description": "Edit"}],
+            },
+        )
+        self.assertEqual(ro_state["report"].verdict, "approve")
+        self.assertEqual(ro_state["report"].change_requests, ())
+        self.assertEqual(ro_state["report"].status, "complete")
 
 
 if __name__ == "__main__":
