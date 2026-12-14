@@ -85,3 +85,34 @@ separating shared cross-book canon from per-book lifecycle artefacts:
         back_matter_<key>.md          # Appendix, Glossary, Bibliography, About the Author
         blurb.md                      # Back-cover jacket copy
 ```
+
+## Output Directory Layout
+
+By default, runtime outputs are written under `output/`, separated into final
+deliverables, Basic Memory vaults, LLM/render caches, and logs (all paths are
+configurable in [config.yaml](../config.yaml)):
+
+```text
+output/
+  generated_books/                    # output_dir: final book deliverables
+    <Title>.docx                      # Print-ready Word manuscript
+    <Title>_Marketing.docx            # Back-cover / marketing copy document
+    <Title>.md                        # Assembled Markdown manuscript
+    <Title>_Summary.md                # Overall book summary
+  memory/                             # api_settings.base_memory_dir
+    .fastembed_cache/                 # Shared FastEmbed model cache
+    <sanitised_model>/
+      <book_slug>/                    # Default per-book <vault_dir>/
+  api_cache/                          # api_settings.base_cache_dir
+    <sanitised_model>/
+      bootstrap/                      # Temporary cache if main_topic is blank
+      <sanitised_topic>_<sha1_8>/     # Per-run LLM cache & scratch files
+        equation_images/              # Rendered LaTeX/Matplotlib PNG images
+        debug_html/                   # Intermediate HTML (save_intermediate_html)
+  logs/                               # debug_options.log_output_path
+    book.log
+```
+
+When `--memory-dir` or `api_settings.memory_dir` is set for a shared-universe
+vault, that explicit path is used directly as `<vault_dir>/` instead of
+`output/memory/<sanitised_model>/<book_slug>/`.

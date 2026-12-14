@@ -85,5 +85,5 @@ Legacy keys from earlier single-mode schemas (`is_fiction`,
   `gutter`), `inline_math_height_multiplier`, `display_math_height_inches`,
   `inline_math_vertical_offset_half_points`.
 - **`debug_options`**: `verbose_debug` (streams `[Thinking]` / `[Response]` in
-  console), `save_intermediate_html` (writes debug HTML alongside `.docx`),
-  `log_output_path`.
+  console), `save_intermediate_html` (writes debug HTML to
+  `<cache_dir>/debug_html/`), `log_output_path`.
