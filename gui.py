@@ -181,10 +181,14 @@ class MainWindow(QMainWindow):
         gen_w["target_words_per_chapter"].setSingleStep(250)
         gen_w["max_revision_rounds"] = QSpinBox()
         gen_w["max_revision_rounds"].setRange(0, 10)
+        gen_w["max_minor_issues"] = QSpinBox()
+        gen_w["max_minor_issues"].setRange(0, 100)
         quality_row.addWidget(QLabel("Words / Chapter:"))
         quality_row.addWidget(gen_w["target_words_per_chapter"])
         quality_row.addWidget(QLabel("Max Revision Rounds:"))
         quality_row.addWidget(gen_w["max_revision_rounds"])
+        quality_row.addWidget(QLabel("Max Minor Issues:"))
+        quality_row.addWidget(gen_w["max_minor_issues"])
         layout.addRow("Length & Critique:", quality_row)
 
         fm_group = QGroupBox("Front Matter (auto / include / exclude)")
@@ -517,6 +521,7 @@ class MainWindow(QMainWindow):
             "max_chapters",
             "target_words_per_chapter",
             "max_revision_rounds",
+            "max_minor_issues",
         ):
             if gen_params.get(key) is not None:
                 gen_w[key].setValue(int(gen_params[key]))
@@ -623,6 +628,7 @@ class MainWindow(QMainWindow):
             "max_chapters": gen_w["max_chapters"].value(),
             "target_words_per_chapter": gen_w["target_words_per_chapter"].value(),
             "max_revision_rounds": gen_w["max_revision_rounds"].value(),
+            "max_minor_issues": gen_w["max_minor_issues"].value(),
             "front_matter": {
                 k: _combo_text_to_config_val(c.currentText())
                 for k, c in gen_w["front_matter"].items()

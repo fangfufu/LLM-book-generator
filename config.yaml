@@ -2,9 +2,7 @@ output_dir: output/generated_books
 generation_params:
   author_name: Fufu Fang
   author_gender: male
-  main_topic: >-
-    Counterintelligence operations against the Reptilian operatives
-    embedded in the British establishment
+  main_topic: Counterintelligence operations against the Reptilian operatives embedded in the British establishment
   book_instructions: ''
   book_title: ''
   book_subtitle: ''
@@ -13,8 +11,9 @@ generation_params:
   random_topic_seed: ''
   target_chapters: 0
   max_chapters: 60
-  target_words_per_chapter: 2000
+  target_words_per_chapter: 0
   max_revision_rounds: 3
+  max_minor_issues: 3
   front_matter:
     table_of_contents: auto
     dedication: auto
@@ -33,7 +32,6 @@ api_settings:
   base_url: http://localhost:11434/v1
   thinking_level: low
   thinking_format: qwen-chat-template
-  # max_tokens: 16384
   max_turns: 0
   context_window: 0
   timeout_seconds: 180

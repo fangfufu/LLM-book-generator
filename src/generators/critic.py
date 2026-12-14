@@ -7,6 +7,7 @@ import pathlib
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from src.constants import DEFAULT_MAX_MINOR_ISSUES
 from src.generators.common import get_language_directive
 from src.llm.api import call_llm_api
 from src.llm.book_tools import create_critic_tools
@@ -147,11 +148,19 @@ def critique_chapter(
         hide_director_notes=True,
         future_book_slugs=future_slugs,
     )
+    gen_params = config.get("generation_params")
+    raw_minor_limit = (
+        gen_params.get("max_minor_issues", DEFAULT_MAX_MINOR_ISSUES)
+        if isinstance(gen_params, Mapping)
+        else DEFAULT_MAX_MINOR_ISSUES
+    )
+    max_minor_issues = max(0, int(raw_minor_limit))
     critic_tools, critic_state = create_critic_tools(
         store,
         chapter_num=plan.chapter_num,
         round_num=round_num,
         latex_errors=latex_errors,
+        max_minor_issues=max_minor_issues,
     )
 
     prior_summaries = (
@@ -275,9 +284,11 @@ def critique_chapter(
         "sibling sections.\n"
         "5. **Style & Syntax**: Matches writing tone, valid Markdown/LaTeX, "
         f"and {get_language_directive(config)}\n\n"
-        "Set `verdict='revise'` ONLY if at least one genuine `major` defect "
-        "requires rewriting (flagging only affected section titles when "
-        "sectioned). Minor polish alone must receive `verdict='approve'`. "
+        "Set `verdict='revise'` if at least one genuine `major` defect "
+        "requires rewriting, or if there are more than "
+        f"{max_minor_issues} `minor` issue(s) (flagging only affected section "
+        f"titles when sectioned). Up to {max_minor_issues} minor issue(s) "
+        "alone may receive `verdict='approve'`. "
         "Submit your review by calling `submit_critique`."
     )
 

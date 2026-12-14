@@ -11,6 +11,7 @@ from tau_agent.messages import TextContent
 from tau_agent.tools import AgentTool, AgentToolResult
 from tau_agent.types import JSONValue
 
+from src.constants import DEFAULT_MAX_MINOR_ISSUES
 from src.memory.book_memory import CategorySpec, slugify_category
 from src.models import (
     BookBlueprint,
@@ -606,9 +607,11 @@ def create_critic_tools(
     chapter_num: int,
     round_num: int,
     latex_errors: Sequence[str] = (),
+    max_minor_issues: int = DEFAULT_MAX_MINOR_ISSUES,
 ) -> tuple[list[AgentTool], dict[str, Any]]:
-    """Creates ``submit_critique`` with anti-nitpick major-only gating."""
+    """Creates ``submit_critique`` with major and minor-threshold gating."""
     state: dict[str, Any] = {"critique": None}
+    minor_limit = max(0, int(max_minor_issues))
     precheck_errors = tuple(str(e).strip() for e in latex_errors if str(e).strip())
 
     async def _submit_critique(
@@ -662,13 +665,25 @@ def create_critic_tools(
         affected = tuple(_as_str_list(arguments.get("affected_sections")))
         verdict: CritiqueVerdict = cast(CritiqueVerdict, raw_verdict)
         auto_approved = False
+        escalated_minor = False
+        has_major = any(iss.severity == "major" for iss in issues)
+        minor_count = sum(1 for iss in issues if iss.severity == "minor")
 
         if precheck_errors and verdict == "approve":
             verdict = "revise"
 
-        if verdict == "revise":
-            has_major = any(iss.severity == "major" for iss in issues)
-            if not has_major:
+        if not has_major and not precheck_errors:
+            if minor_count > minor_limit:
+                if verdict == "approve":
+                    verdict = "revise"
+                escalated_minor = True
+                if not affected:
+                    seen_secs: list[str] = []
+                    for iss in issues:
+                        if iss.section and iss.section not in seen_secs:
+                            seen_secs.append(iss.section)
+                    affected = tuple(seen_secs)
+            elif verdict == "revise":
                 verdict = "approve"
                 affected = ()
                 auto_approved = True
@@ -684,7 +699,15 @@ def create_critic_tools(
         )
         store.save_chapter_critique(chapter_num, critique)
         state["critique"] = critique
-        note = " (minor-only issues auto-approved)" if auto_approved else ""
+        if auto_approved:
+            note = " (minor-only issues auto-approved)"
+        elif escalated_minor:
+            note = (
+                f" (minor issues {minor_count} > threshold {minor_limit}; "
+                "revision required)"
+            )
+        else:
+            note = ""
         return _tool_text(
             f"Recorded critique round {round_num} for Chapter {chapter_num}: "
             f"verdict='{verdict}'{note} with {len(issues)} issue(s)."
@@ -704,8 +727,9 @@ def create_critic_tools(
                     "type": "string",
                     "enum": ["approve", "revise"],
                     "description": (
-                        "Use 'revise' ONLY when at least one 'major' defect "
-                        "must be fixed; otherwise use 'approve'."
+                        "Use 'revise' when at least one 'major' defect must "
+                        "be fixed or when 'minor' issues exceed "
+                        f"{minor_limit}; otherwise use 'approve'."
                     ),
                 },
                 "overall_assessment": {

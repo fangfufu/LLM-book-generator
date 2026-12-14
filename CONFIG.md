@@ -26,6 +26,7 @@ and `book_instructions`.
 | `max_chapters`             | int >= 1 / `60`                     | Hard safety ceiling (`effective_max_chapters = max(target_chapters, max_chapters)`).                                 |
 | `target_words_per_chapter` | int >= 0 / `2000`                   | Soft per-chapter word budget (`0` lets the agent pace freely).                                                       |
 | `max_revision_rounds`      | int >= 0 / `3`                      | Maximum Critic-driven revision passes per chapter (`0` skips Critique).                                              |
+| `max_minor_issues`         | int >= 0 / `3`                      | Maximum acceptable minor review points before revision is required.                                                  |
 
 ### Tri-State Matter Controls (`front_matter` & `back_matter`)
 

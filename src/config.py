@@ -13,6 +13,7 @@ from src.constants import (
     BACK_MATTER_KEYS,
     DEFAULT_CONTEXT_WINDOW,
     DEFAULT_MAX_CHAPTERS,
+    DEFAULT_MAX_MINOR_ISSUES,
     DEFAULT_MAX_REVISION_ROUNDS,
     DEFAULT_MAX_TURNS,
     DEFAULT_TARGET_CHAPTERS,
@@ -162,12 +163,18 @@ def normalise_and_validate_config(
         name="generation_params.max_revision_rounds",
         minimum=0,
     )
+    max_minor_issues = _require_non_negative_int(
+        gen_params.get("max_minor_issues", DEFAULT_MAX_MINOR_ISSUES),
+        name="generation_params.max_minor_issues",
+        minimum=0,
+    )
 
     gen_params["target_chapters"] = target_chapters
     gen_params["max_chapters"] = max_chapters
     gen_params["effective_max_chapters"] = effective_max_chapters
     gen_params["target_words_per_chapter"] = target_words
     gen_params["max_revision_rounds"] = max_revision_rounds
+    gen_params["max_minor_issues"] = max_minor_issues
 
     fm_raw = gen_params.get("front_matter")
     fm_in = dict(fm_raw) if isinstance(fm_raw, Mapping) else {}

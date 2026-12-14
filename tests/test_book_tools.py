@@ -266,6 +266,102 @@ class TestBookTools(unittest.TestCase):
         self.assertIn("verdict='revise'", out_tex)
         self.assertEqual(state_tex["critique"].verdict, "revise")
 
+    def test_critic_minor_issue_threshold(self):
+        # Within threshold (2 <= 2): minor-only revise is auto-approved.
+        tools_ok, state_ok = create_critic_tools(
+            self.store,
+            chapter_num=3,
+            round_num=1,
+            max_minor_issues=2,
+        )
+        out_ok = self._run(
+            tools_ok[0],
+            {
+                "verdict": "revise",
+                "overall_assessment": "Two small phrasing notes.",
+                "issues": [
+                    {
+                        "severity": "minor",
+                        "category": "prose",
+                        "description": "Minor point 1.",
+                    },
+                    {
+                        "severity": "minor",
+                        "category": "prose",
+                        "description": "Minor point 2.",
+                    },
+                ],
+            },
+        )
+        self.assertIn("minor-only issues auto-approved", out_ok)
+        self.assertEqual(state_ok["critique"].verdict, "approve")
+        self.assertTrue(state_ok["critique"].auto_approved_minor_only)
+
+        # Exceeds threshold (3 > 2): approve is escalated to revise.
+        tools_over, state_over = create_critic_tools(
+            self.store,
+            chapter_num=4,
+            round_num=1,
+            max_minor_issues=2,
+        )
+        out_over = self._run(
+            tools_over[0],
+            {
+                "verdict": "approve",
+                "overall_assessment": "Several minor issues.",
+                "issues": [
+                    {
+                        "severity": "minor",
+                        "category": "prose",
+                        "section": "Opening",
+                        "description": "Minor point 1.",
+                    },
+                    {
+                        "severity": "minor",
+                        "category": "clarity",
+                        "section": "Middle",
+                        "description": "Minor point 2.",
+                    },
+                    {
+                        "severity": "minor",
+                        "category": "prose",
+                        "section": "Opening",
+                        "description": "Minor point 3.",
+                    },
+                ],
+            },
+        )
+        self.assertIn("verdict='revise'", out_over)
+        self.assertIn("revision required", out_over)
+        crit_over = state_over["critique"]
+        self.assertEqual(crit_over.verdict, "revise")
+        self.assertFalse(crit_over.auto_approved_minor_only)
+        self.assertEqual(crit_over.affected_sections, ("Opening", "Middle"))
+
+        # Zero threshold: even one minor issue requires revision.
+        tools_zero, state_zero = create_critic_tools(
+            self.store,
+            chapter_num=5,
+            round_num=1,
+            max_minor_issues=0,
+        )
+        self._run(
+            tools_zero[0],
+            {
+                "verdict": "approve",
+                "overall_assessment": "One minor issue.",
+                "issues": [
+                    {
+                        "severity": "minor",
+                        "category": "prose",
+                        "description": "Minor point 1.",
+                    },
+                ],
+            },
+        )
+        self.assertEqual(state_zero["critique"].verdict, "revise")
+        self.assertFalse(state_zero["critique"].auto_approved_minor_only)
+
     def test_publishing_tools_contiguous_parts_and_tristate_overrides(self):
         tools, state = create_publishing_tools(
             self.store,

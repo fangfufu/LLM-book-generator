@@ -25,6 +25,7 @@ class TestConfigNormalisation(unittest.TestCase):
         self.assertEqual(gen["effective_max_chapters"], 60)
         self.assertEqual(gen["target_words_per_chapter"], 2000)
         self.assertEqual(gen["max_revision_rounds"], 3)
+        self.assertEqual(gen["max_minor_issues"], 3)
         self.assertEqual(api["max_turns"], 0)
         self.assertEqual(api["context_window"], 0)
         self.assertEqual(gen["front_matter"]["table_of_contents"], "auto")
@@ -50,17 +51,23 @@ class TestConfigNormalisation(unittest.TestCase):
                     "target_chapters": 80,
                     "max_chapters": 60,
                     "max_revision_rounds": 0,
+                    "max_minor_issues": 0,
                 }
             }
         )
         self.assertEqual(cfg["generation_params"]["effective_max_chapters"], 80)
         self.assertEqual(cfg["generation_params"]["max_revision_rounds"], 0)
+        self.assertEqual(cfg["generation_params"]["max_minor_issues"], 0)
 
         with self.assertRaises(ValueError):
             normalise_and_validate_config({"generation_params": {"max_chapters": 0}})
         with self.assertRaises(ValueError):
             normalise_and_validate_config(
                 {"generation_params": {"max_revision_rounds": -1}}
+            )
+        with self.assertRaises(ValueError):
+            normalise_and_validate_config(
+                {"generation_params": {"max_minor_issues": -1}}
             )
         with self.assertRaises(ValueError):
             normalise_and_validate_config({"api_settings": {"max_turns": -2}})
