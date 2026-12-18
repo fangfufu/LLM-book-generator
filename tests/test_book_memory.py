@@ -9,9 +9,6 @@ import unittest
 from typing import Any
 from unittest.mock import patch
 
-from tau_agent import AssistantMessage, TextContent, ToolCall, Usage, UsageCost
-from tau_ai import AssistantDoneEvent, AssistantStartEvent, FakeProvider, TextDeltaEvent
-
 from src.llm.memory_tools import (
     create_memory_read_tools,
     create_memory_write_tools,
@@ -37,51 +34,16 @@ from src.models import (
     RunTelemetry,
     SectionPlan,
 )
+from tests.llm_test_helpers import (
+    make_fake_bundle,
+    make_scripted_model,
+    text_turn,
+    tool_call_turn,
+)
 
 
 def _run(coro):
     return asyncio.run(coro)
-
-
-def _partial() -> AssistantMessage:
-    return AssistantMessage(content=[])
-
-
-def _text_stream(text: str) -> list[Any]:
-    return [
-        AssistantStartEvent(partial=_partial()),
-        TextDeltaEvent(content_index=0, delta=text, partial=_partial()),
-        AssistantDoneEvent(
-            reason="stop",
-            message=AssistantMessage(
-                content=[TextContent(text=text)],
-                stop_reason="stop",
-                usage=Usage(
-                    input=10, output=5, total_tokens=15, cost=UsageCost(total=0.0001)
-                ),
-            ),
-        ),
-    ]
-
-
-def _tool_call_stream(
-    tool_name: str,
-    arguments: dict[str, Any],
-    call_id: str = "call_1",
-) -> list[Any]:
-    return [
-        AssistantStartEvent(partial=_partial()),
-        AssistantDoneEvent(
-            reason="toolUse",
-            message=AssistantMessage(
-                content=[ToolCall(id=call_id, name=tool_name, arguments=arguments)],
-                stop_reason="toolUse",
-                usage=Usage(
-                    input=10, output=5, total_tokens=15, cost=UsageCost(total=0.0001)
-                ),
-            ),
-        ),
-    ]
 
 
 class TestMemoryDirAndDiscovery(unittest.TestCase):
@@ -490,36 +452,34 @@ class TestSharedUniverseAndTemporalFirewall(unittest.TestCase):
             )
         }
         blocked_dir = _run(
-            tools["bm_read"].execute(
-                "c1",
-                {"identifier": f"books/{self.b2_slug}/overview/book-blueprint.md"},
+            tools["bm_read"].function(
+                **{"identifier": f"books/{self.b2_slug}/overview/book-blueprint.md"}
             )
         )
-        self.assertIn("Temporal Firewall", blocked_dir.content[0].text)
+        self.assertIn("Temporal Firewall", blocked_dir)
 
         blocked_fut = _run(
-            tools["bm_read"].execute(
-                "c2",
-                {"identifier": f"books/{self.b1_slug}/chapters/chapter_01_echoes.md"},
+            tools["bm_read"].function(
+                **{"identifier": f"books/{self.b1_slug}/chapters/chapter_01_echoes.md"}
             )
         )
-        self.assertIn("Temporal Firewall", blocked_fut.content[0].text)
+        self.assertIn("Temporal Firewall", blocked_fut)
 
         blocked_fut_only = _run(
-            tools["bm_read"].execute("c3", {"identifier": "characters/Future Relic.md"})
+            tools["bm_read"].function(**{"identifier": "characters/Future Relic.md"})
         )
-        self.assertIn("Temporal Firewall", blocked_fut_only.content[0].text)
+        self.assertIn("Temporal Firewall", blocked_fut_only)
 
         shared_read = _run(
-            tools["bm_read"].execute("c4", {"identifier": "characters/Dr. Vance.md"})
+            tools["bm_read"].function(**{"identifier": "characters/Dr. Vance.md"})
         )
-        shared_txt = shared_read.content[0].text
+        shared_txt = shared_read
         self.assertIn("Year 180", shared_txt)
         self.assertNotIn(f"#book-{self.b1_slug}", shared_txt)
 
-        listed = _run(tools["bm_list"].execute("c5", {"path": "characters"}))
-        self.assertIn("Dr. Vance", listed.content[0].text)
-        self.assertNotIn("Future Relic", listed.content[0].text)
+        listed = _run(tools["bm_list"].function(**{"path": "characters"}))
+        self.assertIn("Dr. Vance", listed)
+        self.assertNotIn("Future Relic", listed)
 
         # Merging Early Draft Name into Dr. Vance rewrites b2's chapter,
         # while NEVER mutating b1's archived chapter prose!
@@ -549,40 +509,37 @@ class TestSharedUniverseAndTemporalFirewall(unittest.TestCase):
         write_tools_list, _ = create_memory_write_tools(b2, chapter_num=1)
         wt = {t.name: t for t in write_tools_list}
         err_other = _run(
-            wt["bm_write"].execute(
-                "w1",
-                {
+            wt["bm_write"].function(
+                **{
                     "title": "Hacked",
                     "directory": f"books/{self.b1_slug}/chapters",
                     "content": "bad",
-                },
+                }
             )
         )
-        self.assertIn("read-only", err_other.content[0].text)
+        self.assertIn("read-only", err_other)
         err_life = _run(
-            wt["bm_write"].execute(
-                "w2",
-                {
+            wt["bm_write"].function(
+                **{
                     "title": "Blueprint Hack",
                     "directory": f"books/{self.b2_slug}/overview",
                     "content": "bad",
-                },
+                }
             )
         )
-        self.assertIn("Refused", err_life.content[0].text)
+        self.assertIn("Refused", err_life)
 
         # Layer 2a deterministic duplicate redirect & Layer 2b semantic gate.
         dup_redirect = _run(
-            wt["bm_write"].execute(
-                "w3",
-                {
+            wt["bm_write"].function(
+                **{
                     "title": "Vance",
                     "directory": "characters",
                     "content": "Another note about Vance",
-                },
+                }
             )
         )
-        self.assertIn("DUPLICATE_REDIRECT", dup_redirect.content[0].text)
+        self.assertIn("DUPLICATE_REDIRECT", dup_redirect)
 
 
 class TestContinuityAndSchemaHelpers(unittest.TestCase):
@@ -592,6 +549,7 @@ class TestContinuityAndSchemaHelpers(unittest.TestCase):
             slug = compute_book_slug("Algorithmic Design")
             cfg: dict[str, Any] = {
                 "llm_config": {"resolved_context_window": 4096},
+                "resolved_context_window": 4096,
                 "basic_memory": {"memory_dir": str(vault)},
             }
             backend = FakeMemoryBackend(vault, book_slug=slug)
@@ -616,9 +574,9 @@ class TestContinuityAndSchemaHelpers(unittest.TestCase):
                 # Force chunking by supplying a chapter longer than 35% of window.
                 long_para_a = "Dijkstra's algorithm finds shortest paths. " * 140
                 long_para_b = "Bellman-Ford handles negative edge weights. " * 140
-                provider = FakeProvider(
+                model, _ = make_scripted_model(
                     [
-                        _tool_call_stream(
+                        tool_call_turn(
                             "bm_write",
                             {
                                 "title": "Dijkstra Algorithm",
@@ -630,14 +588,15 @@ class TestContinuityAndSchemaHelpers(unittest.TestCase):
                             },
                             "c1",
                         ),
-                        _text_stream("Chunk 1 logged."),
-                        _text_stream("Chunk 2 logged."),
+                        text_turn("Chunk 1 logged."),
+                        text_turn("Chunk 2 logged."),
                     ]
                 )
+                bundle = make_fake_bundle(model)
                 telemetry = RunTelemetry()
                 with patch(
                     "src.llm.api.build_model_provider",
-                    return_value=(provider, "fake-model"),
+                    return_value=(bundle, "fake-model"),
                 ):
                     stats = store.update_book_memory_after_chapter(
                         cfg,
@@ -664,9 +623,9 @@ class TestContinuityAndSchemaHelpers(unittest.TestCase):
                     chapter_num=1,
                     folder="concepts",
                 )
-                cons_provider = FakeProvider(
+                cons_model, _ = make_scripted_model(
                     [
-                        _tool_call_stream(
+                        tool_call_turn(
                             "merge_memory_notes",
                             {
                                 "source_path": "concepts/Graph Traversal Algorithms.md",
@@ -675,12 +634,13 @@ class TestContinuityAndSchemaHelpers(unittest.TestCase):
                             },
                             "m1",
                         ),
-                        _text_stream("Merged duplicate."),
+                        text_turn("Merged duplicate."),
                     ]
                 )
+                cons_bundle = make_fake_bundle(cons_model)
                 with patch(
                     "src.llm.api.build_model_provider",
-                    return_value=(cons_provider, "fake-model"),
+                    return_value=(cons_bundle, "fake-model"),
                 ):
                     merges = store.run_consolidation_pass(cfg, telemetry=telemetry)
                 self.assertEqual(merges, 1)

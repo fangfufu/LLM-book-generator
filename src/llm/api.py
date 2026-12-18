@@ -1,16 +1,17 @@
 """
-LLM API interaction layer built on the Tau (``tau-ai``) agent framework.
+LLM API interaction layer built on the ``pydantic-ai-slim`` agent framework.
 
-Sends prompts through ``tau_agent.AgentHarness``, supporting single-turn
-generation (``tools=[]``) and multi-turn agentic runs with custom
-``AgentTool``s, unlimited local turns with duplicate-call loop detection,
-3-tier ``tau_coding`` context compaction, completion nudges, and per-stage
-telemetry.
+Sends prompts through ``pydantic_ai.Agent``, supporting single-turn
+generation (``tools=[]``) and multi-turn agentic runs with flat-schema
+tools, unlimited local turns with duplicate-call loop detection, 3-tier
+context compaction via ``BookPipelineCapability``, completion nudges, and
+per-stage telemetry.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import json
 import logging
@@ -18,42 +19,50 @@ import pathlib
 import re
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
-from tau_agent.events import (
-    MessageEndEvent,
-    MessageUpdateEvent,
-    ToolExecutionEndEvent,
-    ToolExecutionStartEvent,
+from genai_prices import calc_price
+from pydantic_ai import Agent, AgentRunResultEvent, Tool, UsageLimits
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    ValidatedToolArgs,
+    WrapToolExecuteHandler,
 )
-from tau_agent.harness import AgentHarness, AgentHarnessConfig
-from tau_agent.messages import (
-    AgentMessage,
-    AssistantMessage,
-    TextContent,
-    ToolCall,
-    ToolResultMessage,
-    UserMessage,
+from pydantic_ai.exceptions import UsageLimitExceeded
+from pydantic_ai.messages import (
+    FunctionToolCallEvent,
+    FunctionToolResultEvent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    PartDeltaEvent,
+    PartStartEvent,
+    TextPart,
+    TextPartDelta,
+    ThinkingPart,
+    ThinkingPartDelta,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
 )
-from tau_agent.tools import AgentTool
-from tau_agent.turns import AgentTurnContext, AgentTurnDecision
-from tau_ai.events import (
-    AssistantDoneEvent,
-    AssistantErrorEvent,
-    TextDeltaEvent,
-    ThinkingDeltaEvent,
-)
-from tau_coding.context_window import (
+from pydantic_ai.models import Model
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import RunContext, ToolDefinition
+
+from src.llm.compaction import (
     COMPACTION_SUMMARY_PREFIX,
     SUMMARIZATION_SYSTEM_PROMPT,
     build_compaction_summary_prompt,
     estimate_context_tokens,
     estimate_message_tokens,
+    find_recent_turn_start,
+    prune_old_tool_results,
     summarize_messages_for_compaction,
+    tool_return_text,
 )
-
 from src.llm.provider import (
+    ModelBundle,
     build_model_provider,
     get_configured_model_name,
     get_resolved_context_window,
@@ -73,8 +82,13 @@ _READ_ONLY_MEMORY_TOOLS: frozenset[str] = frozenset(
 _TIER1_FILL_RATIO = 0.70
 _TIER2_FILL_RATIO = 0.85
 _MAX_COMPACTIONS_PER_SESSION = 2
-_PRUNE_MIN_CHARS = 200
 _DUPLICATE_CALL_LIMIT = 3
+
+_CONTEXT_WRAP_UP_NOTICE = (
+    "Context notice: earlier tool outputs were compacted "
+    "to preserve workspace. Please finish up and produce "
+    "your final output or terminal tool call."
+)
 
 
 # --- Caching Mechanism ---
@@ -191,233 +205,166 @@ def _summarize_tool_args(args: Any) -> str:
         return "<unprintable args>"
 
 
-def _result_text_length(result: Any) -> int:
-    """Returns the total text length of an ``AgentToolResult``."""
+def _result_text_length(content: Any) -> int:
+    """Returns the text length of a tool result content value."""
     try:
-        return sum(
-            len(block.text) for block in result.content if hasattr(block, "text")
-        )
+        return len(tool_return_text(content))
     except Exception:
         return 0
 
 
-# --- Context Pressure & Compaction Helpers ---
-
-
-def _find_recent_turn_start(
-    messages: tuple[AgentMessage, ...] | list[AgentMessage],
-    *,
-    keep_turns: int,
-) -> int | None:
-    """
-    Returns the index of the earliest ``AssistantMessage`` among the last
-    ``keep_turns`` turns (excluding ``messages[0]``).
-    """
-    assistant_indices = [
-        idx
-        for idx, msg in enumerate(messages)
-        if idx > 0 and isinstance(msg, AssistantMessage)
-    ]
-    if len(assistant_indices) <= keep_turns:
-        return None
-    return assistant_indices[-keep_turns]
-
-
-def _prune_old_tool_results(
-    messages: list[AgentMessage],
-    *,
-    keep_turns: int = 2,
-) -> tuple[list[AgentMessage], int, int]:
-    """
-    Tier 1 zero-cost pruning: replaces bulky ``ToolResultMessage`` bodies
-    prior to the most recent ``keep_turns`` turns with concise stubs.
-    """
-    cutoff = _find_recent_turn_start(messages, keep_turns=keep_turns)
-    if cutoff is None or cutoff <= 1:
-        return messages, 0, 0
-
-    pruned_count = 0
-    chars_saved = 0
-    updated: list[AgentMessage] = []
-    for idx, msg in enumerate(messages):
-        if 0 < idx < cutoff and isinstance(msg, ToolResultMessage):
-            raw_text = msg.text
-            if len(raw_text) > _PRUNE_MIN_CHARS and not raw_text.startswith(
-                "[Compacted earlier "
-            ):
-                stub = f"[Compacted earlier {msg.tool_name} result — re-read if needed]"
-                chars_saved += max(0, len(raw_text) - len(stub))
-                pruned_count += 1
-                updated.append(
-                    ToolResultMessage(
-                        tool_call_id=msg.tool_call_id,
-                        tool_name=msg.tool_name,
-                        content=[TextContent(text=stub)],
-                        details=msg.details,
-                        is_error=msg.is_error,
-                    )
-                )
-                continue
-        updated.append(msg)
-    return updated, pruned_count, chars_saved
-
-
-async def _summarise_middle_history(
-    provider: Any,
-    model: str,
-    middle: tuple[AgentMessage, ...],
-) -> str:
-    """
-    Summarises middle history via ``tau_coding.context_window`` prompt,
-    falling back deterministically to ``summarize_messages_for_compaction``.
-    """
-    prompt_text = build_compaction_summary_prompt(middle)
+def _record_response_usage(
+    telemetry: RunTelemetry,
+    stage: str,
+    request_usage: Any,
+    model_name: str,
+) -> None:
+    """Records one telemetry entry for a single ``ModelResponse`` usage."""
+    input_tokens = request_usage.input_tokens or 0
+    output_tokens = request_usage.output_tokens or 0
+    details = request_usage.details or {}
+    reasoning_tokens = int(
+        details.get("thinking_tokens")
+        or details.get("reasoning_tokens")
+        or getattr(request_usage, "output_reasoning_tokens", 0)
+        or 0
+    )
+    total_tokens = request_usage.total_tokens or (input_tokens + output_tokens)
+    cost = 0.0
     try:
-        chunks: list[str] = []
-        async for event in provider.stream_response(
-            model=model,
-            system=SUMMARIZATION_SYSTEM_PROMPT,
-            messages=[UserMessage(content=prompt_text)],
-            tools=[],
-        ):
-            if isinstance(event, AssistantDoneEvent):
-                done_text = event.message.text.strip()
-                if done_text:
-                    return done_text
-            elif isinstance(event, TextDeltaEvent):
-                chunks.append(event.delta)
-            elif isinstance(event, AssistantErrorEvent):
-                break
-        joined = "".join(chunks).strip()
-        if joined:
-            return joined
-    except Exception as exc:
-        logging.debug(
-            "Middle-history summarisation call failed (%s); "
-            "falling back to deterministic summary.",
-            exc,
-        )
-    return summarize_messages_for_compaction(middle)
+        cost = float(calc_price(request_usage, model_ref=model_name).total_price)
+    except Exception:
+        # Local / unlisted models have no genai-prices entry.
+        cost = 0.0
+    telemetry.record_usage(
+        stage,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        reasoning_tokens=reasoning_tokens,
+        total_tokens=total_tokens,
+        cost=cost,
+    )
 
 
-# --- Agent Runner ---
+# --- Pipeline Capability: loop detection, read gate, compaction ---
 
 
-async def _run_tau_agent_async(
-    prompt: str,
-    config: dict[str, Any],
-    *,
-    system_prompt: str = "",
-    tools: list[AgentTool] | None = None,
-    max_turns: int | None = None,
-    provider_override: Any = None,
-    completion_check: Callable[[], str | None] | None = None,
-    max_nudges: int = 2,
-    telemetry: RunTelemetry | None = None,
-    stage: str = "",
-) -> str | None:
+class BookPipelineCapability(AbstractCapability[None]):
     """
-    Runs a single prompt (and optional tool loop / nudges) through
-    ``tau_agent.AgentHarness`` and returns the cleaned final text.
+    Per-run pipeline guards for book generation agent runs.
+
+    ``wrap_tool_execute`` intercepts Tier 3 read-gated memory calls and
+    duplicate-call loops, returning the warning strings directly as tool
+    outputs so Pydantic AI's retry counters are never burned.
+    ``process_history`` implements the 3-tier context compaction: Tier 1
+    prunes bulky old tool results, Tier 2 summarises the middle history, and
+    Tier 3 activates the read-tool gate.
     """
-    verbose_debug = bool(config.get("debug_options", {}).get("verbose_debug", False))
-    tool_list = list(tools or [])
-    ctx_window = get_resolved_context_window(config)
 
-    owns_provider = provider_override is None
-    model = get_configured_model_name(config)
-    if owns_provider:
-        provider, model = build_model_provider(config)
-    else:
-        provider = provider_override
+    def __init__(
+        self,
+        *,
+        ctx_window: int,
+        system_prompt: str,
+        tools: Sequence[Tool[Any]],
+        model: Model,
+        model_settings: ModelSettings | None = None,
+    ) -> None:
+        self.ctx_window = ctx_window
+        self.system_prompt = system_prompt
+        self.tools = list(tools)
+        self.model = model
+        self.model_settings = model_settings
+        self.call_counts: dict[tuple[str, str], int] = {}
+        self.read_gate_active = False
+        self.compactions_done = 0
+        self.wrap_up_notice_sent = False
 
-    call_counts: dict[tuple[str, str], int] = {}
-    read_gate_active = False
-    compactions_done = 0
-    needs_continue = False
-    wrap_up_notice_sent = False
-    turns_completed = 0
-    run_start = time.monotonic()
-
-    harness: AgentHarness | None = None
-
-    async def before_tool_call(call: ToolCall) -> tuple[bool, str | None]:
-        if read_gate_active and call.name in _READ_ONLY_MEMORY_TOOLS:
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        if self.read_gate_active and call.tool_name in _READ_ONLY_MEMORY_TOOLS:
             return (
-                True,
                 "CONTEXT_LIMIT_APPROACHING: Context window capacity is "
                 "nearly exhausted. Do not execute additional read or search "
                 "calls; use the notes already gathered to call your required "
-                "output tool or return your final response immediately.",
+                "output tool or return your final response immediately."
             )
 
         try:
-            args_key = json.dumps(call.arguments, sort_keys=True, default=str)
+            args_key = json.dumps(args, sort_keys=True, default=str)
         except Exception:
-            args_key = str(call.arguments)
-        call_key = (call.name, args_key)
-        count = call_counts.get(call_key, 0) + 1
-        call_counts[call_key] = count
+            args_key = str(args)
+        call_key = (call.tool_name, args_key)
+        count = self.call_counts.get(call_key, 0) + 1
+        self.call_counts[call_key] = count
         if count >= _DUPLICATE_CALL_LIMIT:
             logging.warning(
                 "Duplicate tool call loop detected: %s called %d times with "
                 "identical arguments.",
-                call.name,
+                call.tool_name,
                 count,
             )
             return (
-                True,
-                f"LOOP_DETECTED: You have already called '{call.name}' with "
-                f"these exact arguments {count - 1} time(s). Stop repeating "
-                "this call and proceed with the information already available "
-                "to complete your task.",
+                f"LOOP_DETECTED: You have already called '{call.tool_name}' "
+                f"with these exact arguments {count - 1} time(s). Stop "
+                "repeating this call and proceed with the information already "
+                "available to complete your task."
             )
-        return False, None
+        return await handler(args)
 
-    async def finish_turn(
-        turn_ctx: AgentTurnContext, _signal: Any
-    ) -> AgentTurnDecision | None:
-        nonlocal read_gate_active, compactions_done, needs_continue
-        nonlocal wrap_up_notice_sent, turns_completed
-        turns_completed += 1
+    async def process_history(
+        self, ctx: RunContext[None], messages: list[ModelMessage]
+    ) -> list[ModelMessage]:
+        working = list(messages)
+        if len(working) <= 1:
+            return messages
 
-        if harness is None:
-            return None
-
-        if (
-            max_turns is not None
-            and turns_completed >= max_turns
-            and turn_ctx.tool_results
-        ):
-            return AgentTurnDecision(action="end")
-
-        usage = turn_ctx.message.usage
-        reported_input = usage.input or usage.total_tokens
-        if reported_input > 0:
-            trailing = sum(
-                estimate_message_tokens(msg) for msg in turn_ctx.tool_results
+        # Current context size: prefer the provider-reported prompt size of
+        # the latest model response plus the trailing tool returns received
+        # since, falling back to a full heuristic estimate.
+        current_tokens = 0
+        last_response_idx: int | None = None
+        for idx in range(len(working) - 1, -1, -1):
+            if isinstance(working[idx], ModelResponse):
+                last_response_idx = idx
+                break
+        if last_response_idx is not None:
+            response_usage = working[last_response_idx].usage
+            reported_input = int(
+                response_usage.input_tokens or response_usage.total_tokens or 0
             )
-            current_tokens = reported_input + trailing
-        else:
+            if reported_input > 0:
+                trailing = sum(
+                    estimate_message_tokens(msg)
+                    for msg in working[last_response_idx + 1 :]
+                )
+                current_tokens = reported_input + trailing
+        if current_tokens <= 0:
             current_tokens = estimate_context_tokens(
-                system=system_prompt,
-                messages=turn_ctx.messages,
-                tools=tuple(tool_list),
+                system=self.system_prompt,
+                messages=working,
+                tools=self.tools,
             )
 
-        fill_ratio = current_tokens / max(1, ctx_window)
+        fill_ratio = current_tokens / max(1, self.ctx_window)
         if fill_ratio < _TIER1_FILL_RATIO:
-            return None
+            return messages
 
-        working_msgs = list(turn_ctx.messages)
         msgs_changed = False
 
         # Tier 1: Zero-cost tool-result pruning.
-        pruned_msgs, pruned_count, chars_saved = _prune_old_tool_results(
-            working_msgs, keep_turns=2
+        pruned_msgs, pruned_count, chars_saved = prune_old_tool_results(
+            working, keep_turns=2
         )
         if pruned_count > 0:
-            working_msgs = pruned_msgs
+            working = pruned_msgs
             msgs_changed = True
             logging.info(
                 "Context pressure Tier 1: pruned %d earlier tool result(s), "
@@ -427,186 +374,285 @@ async def _run_tau_agent_async(
             )
 
         post_prune_tokens = max(0, current_tokens - (chars_saved // 4))
-        post_prune_ratio = post_prune_tokens / max(1, ctx_window)
+        post_prune_ratio = post_prune_tokens / max(1, self.ctx_window)
 
-        # Tier 2: tau_coding middle-history compaction (max 2 per session).
+        # Tier 2: middle-history compaction (max 2 per session).
         if post_prune_ratio >= _TIER2_FILL_RATIO:
-            if compactions_done < _MAX_COMPACTIONS_PER_SESSION:
-                recent_start = _find_recent_turn_start(working_msgs, keep_turns=2)
+            if self.compactions_done < _MAX_COMPACTIONS_PER_SESSION:
+                recent_start = find_recent_turn_start(working, keep_turns=2)
                 if recent_start is None:
-                    recent_start = _find_recent_turn_start(working_msgs, keep_turns=1)
+                    recent_start = find_recent_turn_start(working, keep_turns=1)
                 if recent_start is not None and recent_start > 1:
-                    middle = tuple(working_msgs[1:recent_start])
-                    summary_text = await _summarise_middle_history(
-                        provider, model, middle
+                    middle = working[1:recent_start]
+                    summary_text = await self._summarise_middle_history(middle)
+                    summary_request = ModelRequest(
+                        parts=[
+                            UserPromptPart(
+                                content=(f"{COMPACTION_SUMMARY_PREFIX}{summary_text}")
+                            )
+                        ]
                     )
-                    max_ts = max(
-                        (int(getattr(m, "timestamp", 0) or 0) for m in working_msgs),
-                        default=0,
-                    )
-                    summary_msg = UserMessage(
-                        content=f"{COMPACTION_SUMMARY_PREFIX}{summary_text}",
-                        timestamp=max(max_ts + 1, int(time.time() * 1000)),
-                    )
-                    working_msgs = [
-                        working_msgs[0],
-                        summary_msg,
-                        *working_msgs[recent_start:],
+                    working = [
+                        working[0],
+                        summary_request,
+                        *working[recent_start:],
                     ]
-                    compactions_done += 1
+                    self.compactions_done += 1
                     msgs_changed = True
                     logging.info(
                         "Context pressure Tier 2: compacted %d middle "
                         "message(s) (compaction %d/%d).",
                         len(middle),
-                        compactions_done,
+                        self.compactions_done,
                         _MAX_COMPACTIONS_PER_SESSION,
                     )
                     estimated_after = estimate_context_tokens(
-                        system=system_prompt,
-                        messages=tuple(working_msgs),
-                        tools=tuple(tool_list),
+                        system=self.system_prompt,
+                        messages=working,
+                        tools=self.tools,
                     )
-                    if estimated_after / max(1, ctx_window) >= _TIER2_FILL_RATIO:
-                        read_gate_active = True
+                    if estimated_after / max(1, self.ctx_window) >= _TIER2_FILL_RATIO:
+                        self.read_gate_active = True
                 else:
-                    read_gate_active = True
+                    self.read_gate_active = True
             else:
-                read_gate_active = True
+                self.read_gate_active = True
 
-            if read_gate_active:
+            if self.read_gate_active:
                 logging.warning(
                     "Context pressure Tier 3: enabling read-tool gate at "
                     "%.0f%% context fill.",
                     post_prune_ratio * 100,
                 )
 
+        # Wrap-up notice: nudge the model to finish once after compaction.
         if (
             msgs_changed
-            and not wrap_up_notice_sent
-            and working_msgs
-            and isinstance(working_msgs[-1], ToolResultMessage)
+            and not self.wrap_up_notice_sent
+            and working
+            and isinstance(working[-1], ModelRequest)
+            and any(isinstance(part, ToolReturnPart) for part in working[-1].parts)
         ):
-            working_msgs.append(
-                UserMessage(
-                    content=(
-                        "Context notice: earlier tool outputs were compacted "
-                        "to preserve workspace. Please finish up and produce "
-                        "your final output or terminal tool call."
-                    )
-                )
+            last_request = working[-1]
+            working[-1] = dataclasses.replace(
+                last_request,
+                parts=[
+                    *last_request.parts,
+                    UserPromptPart(content=_CONTEXT_WRAP_UP_NOTICE),
+                ],
             )
-            wrap_up_notice_sent = True
+            self.wrap_up_notice_sent = True
 
-        if msgs_changed:
-            harness.replace_messages(working_msgs)
-            if turn_ctx.tool_results:
-                needs_continue = True
-                return AgentTurnDecision(action="end")
-        return None
+        return working if msgs_changed else messages
+
+    async def _summarise_middle_history(self, middle: Sequence[ModelMessage]) -> str:
+        """
+        Summarises middle history via a lightweight summariser ``Agent``,
+        falling back deterministically to
+        ``summarize_messages_for_compaction``.
+        """
+        prompt_text = build_compaction_summary_prompt(middle)
+        try:
+            summariser: Agent[None, str] = Agent(
+                model=self.model,
+                instructions=SUMMARIZATION_SYSTEM_PROMPT,
+                model_settings=self.model_settings,
+                output_type=str,
+            )
+            result = await summariser.run(prompt_text)
+            summary = (result.output or "").strip()
+            if summary:
+                return summary
+        except Exception as exc:
+            logging.debug(
+                "Middle-history summarisation call failed (%s); "
+                "falling back to deterministic summary.",
+                exc,
+            )
+        return summarize_messages_for_compaction(middle)
+
+
+# --- Agent Runner ---
+
+
+async def _run_pydantic_agent_async(
+    prompt: str,
+    config: dict[str, Any],
+    *,
+    system_prompt: str = "",
+    tools: list[Tool[Any]] | None = None,
+    max_turns: int | None = None,
+    model_override: Model | None = None,
+    completion_check: Callable[[], str | None] | None = None,
+    max_nudges: int = 2,
+    telemetry: RunTelemetry | None = None,
+    stage: str = "",
+) -> str | None:
+    """
+    Runs a single prompt (and optional tool loop / nudges) through a
+    ``pydantic_ai.Agent`` and returns the cleaned final text.
+    """
+    verbose_debug = bool(config.get("debug_options", {}).get("verbose_debug", False))
+    tool_list = list(tools or [])
+    ctx_window = get_resolved_context_window(config)
+
+    owns_bundle = model_override is None
+    model_name = get_configured_model_name(config)
+    bundle: ModelBundle | None = None
+    if owns_bundle:
+        bundle, model_name = build_model_provider(config)
+        active_model: Model = bundle.model
+        bundle_settings = bundle.model_settings
+        bundle_capabilities = bundle.capabilities
+    else:
+        active_model = model_override
+        bundle_settings = None
+        bundle_capabilities = ()
+
+    pipeline_capability = BookPipelineCapability(
+        ctx_window=ctx_window,
+        system_prompt=system_prompt,
+        tools=tool_list,
+        model=active_model,
+        model_settings=bundle_settings,
+    )
+
+    agent: Agent[None, str] = Agent(
+        model=active_model,
+        instructions=system_prompt or None,
+        tools=tool_list,
+        model_settings=bundle_settings,
+        capabilities=[*bundle_capabilities, pipeline_capability],
+        output_type=str,
+    )
+
+    reasoning_parts: list[str] = []
+    message_history: list[ModelMessage] | None = None
+    seen_message_count = 0
+    nudges_used = 0
+    current_prompt = prompt
+    used_requests = 0
+    final_text = ""
+    run_start = time.monotonic()
 
     try:
-        harness = AgentHarness(
-            AgentHarnessConfig(
-                provider=provider,
-                model=model,
-                system=system_prompt,
-                tools=tool_list,
-                max_turns=max_turns,
-                before_tool_call=before_tool_call if tool_list else None,
-                finish_turn=finish_turn if tool_list else None,
-            )
-        )
-
-        last_assistant_message: AssistantMessage | None = None
-        reasoning_parts: list[str] = []
-        stream_section: str | None = None
-        nudges_used = 0
-        next_prompt: str | None = prompt
-
         while True:
-            needs_continue = False
-            if next_prompt is not None:
-                stream = harness.prompt(next_prompt)
-                next_prompt = None
-            else:
-                stream = harness.continue_()
-
-            async for event in stream:
-                if isinstance(event, MessageUpdateEvent):
-                    inner = event.assistant_message_event
-                    if isinstance(inner, ThinkingDeltaEvent):
-                        reasoning_parts.append(inner.delta)
-                        if verbose_debug:
-                            if stream_section != "thinking":
-                                print("\n[Thinking] ", end="", flush=True)
-                                stream_section = "thinking"
-                            print(inner.delta, end="", flush=True)
-                    elif isinstance(inner, TextDeltaEvent):
-                        if verbose_debug:
-                            if stream_section != "response":
-                                print("\n[Response] ", end="", flush=True)
-                                stream_section = "response"
-                            print(inner.delta, end="", flush=True)
-                elif isinstance(event, ToolExecutionStartEvent):
-                    logging.info(
-                        "Tool call started: %s (args: %s)",
-                        event.tool_name,
-                        _summarize_tool_args(event.args),
-                    )
-                    if verbose_debug:
-                        stream_section = None
-                elif isinstance(event, ToolExecutionEndEvent):
-                    status = "error" if event.is_error else "completed"
-                    logging.info(
-                        "Tool call %s: %s (result: %d chars)",
-                        status,
-                        event.tool_name,
-                        _result_text_length(event.result),
-                    )
-                elif isinstance(event, MessageEndEvent):
-                    if isinstance(event.message, AssistantMessage):
-                        message = event.message
-                        usage = message.usage
-                        logging.info(
-                            "Assistant message finished "
-                            "(stop_reason='%s'). Token usage: input=%d, "
-                            "output=%d, reasoning=%s, total=%d, cost=$%.6f.",
-                            message.stop_reason,
-                            usage.input,
-                            usage.output,
-                            usage.reasoning,
-                            usage.total_tokens,
-                            usage.cost.total,
-                        )
-                        if message.timing is not None:
+            if max_turns is not None and used_requests >= max_turns:
+                logging.warning(
+                    "Agentic run stopped: reached the max_turns limit (%d).",
+                    max_turns,
+                )
+                break
+            run_limits = UsageLimits(
+                request_limit=(
+                    None if max_turns is None else max(1, max_turns - used_requests)
+                )
+            )
+            stream_section: str | None = None
+            run_result = None
+            try:
+                async with agent.run_stream_events(
+                    current_prompt,
+                    message_history=message_history,
+                    usage_limits=run_limits,
+                ) as events:
+                    async for event in events:
+                        if isinstance(event, PartStartEvent):
+                            part = event.part
+                            if isinstance(part, ThinkingPart):
+                                chunk = part.content or ""
+                                reasoning_parts.append(chunk)
+                                if verbose_debug and chunk:
+                                    if stream_section != "thinking":
+                                        print("\n[Thinking] ", end="", flush=True)
+                                        stream_section = "thinking"
+                                    print(chunk, end="", flush=True)
+                            elif isinstance(part, TextPart):
+                                if verbose_debug and part.content:
+                                    if stream_section != "response":
+                                        print("\n[Response] ", end="", flush=True)
+                                        stream_section = "response"
+                                    print(part.content, end="", flush=True)
+                        elif isinstance(event, PartDeltaEvent):
+                            delta = event.delta
+                            if isinstance(delta, ThinkingPartDelta):
+                                chunk = delta.content_delta or ""
+                                reasoning_parts.append(chunk)
+                                if verbose_debug and chunk:
+                                    if stream_section != "thinking":
+                                        print("\n[Thinking] ", end="", flush=True)
+                                        stream_section = "thinking"
+                                    print(chunk, end="", flush=True)
+                            elif isinstance(delta, TextPartDelta):
+                                if verbose_debug and delta.content_delta:
+                                    if stream_section != "response":
+                                        print("\n[Response] ", end="", flush=True)
+                                        stream_section = "response"
+                                    print(delta.content_delta, end="", flush=True)
+                        elif isinstance(event, FunctionToolCallEvent):
                             logging.info(
-                                "Response timing: first output in %s ms, total %s ms.",
-                                message.timing.time_to_first_output_ms,
-                                message.timing.total_duration_ms,
+                                "Tool call started: %s (args: %s)",
+                                event.part.tool_name,
+                                _summarize_tool_args(event.part.args_as_dict()),
                             )
-                        if telemetry is not None:
-                            telemetry.record_usage(
-                                stage or "general",
-                                input_tokens=usage.input,
-                                output_tokens=usage.output,
-                                reasoning_tokens=usage.reasoning or 0,
-                                total_tokens=usage.total_tokens,
-                                cost=usage.cost.total,
-                            )
-                        if message.stop_reason == "error":
                             if verbose_debug:
-                                print("\n--- End Stream (Error) ---")
-                            raise RuntimeError(
-                                message.error_message
-                                or "Assistant message ended with an error."
+                                stream_section = None
+                        elif isinstance(event, FunctionToolResultEvent):
+                            logging.info(
+                                "Tool call completed: %s (result: %d chars)",
+                                event.part.tool_name,
+                                _result_text_length(event.part.content),
                             )
-                        last_assistant_message = message
+                        elif isinstance(event, AgentRunResultEvent):
+                            run_result = event.result
+                            message_history = run_result.all_messages()
+            except UsageLimitExceeded:
+                logging.warning(
+                    "Agentic run reached the request limit (%s); using the "
+                    "latest output available.",
+                    max_turns,
+                )
+                break
 
-            if needs_continue:
-                if max_turns is not None and turns_completed >= max_turns:
-                    break
-                continue
+            if run_result is not None:
+                usage = run_result.usage
+                used_requests += usage.requests or 0
+                all_messages = run_result.all_messages()
+                new_messages = all_messages[seen_message_count:]
+                seen_message_count = len(all_messages)
+                if telemetry is not None:
+                    # Record one telemetry entry per model response, matching
+                    # the per-request accounting of the previous harness.
+                    for msg in new_messages:
+                        if not isinstance(msg, ModelResponse):
+                            continue
+                        request_usage = msg.usage
+                        _record_response_usage(
+                            telemetry,
+                            stage or "general",
+                            request_usage,
+                            model_name,
+                        )
+                input_tokens = usage.input_tokens or 0
+                output_tokens = usage.output_tokens or 0
+                details = usage.details or {}
+                reasoning_tokens = int(
+                    details.get("thinking_tokens")
+                    or details.get("reasoning_tokens")
+                    or getattr(usage, "output_reasoning_tokens", 0)
+                    or 0
+                )
+                total_tokens = usage.total_tokens or (input_tokens + output_tokens)
+                logging.info(
+                    "Model run finished. Token usage: input=%d, output=%d, "
+                    "reasoning=%d, total=%d, requests=%d.",
+                    input_tokens,
+                    output_tokens,
+                    reasoning_tokens,
+                    total_tokens,
+                    usage.requests or 0,
+                )
+                final_text = run_result.output or ""
 
             if completion_check is not None:
                 nudge = completion_check()
@@ -618,7 +664,7 @@ async def _run_tau_agent_async(
                         max_nudges,
                         stage or "general",
                     )
-                    next_prompt = nudge
+                    current_prompt = nudge
                     continue
             break
 
@@ -637,14 +683,11 @@ async def _run_tau_agent_async(
             logging.info("Reasoning process captured (%d chars).", len(reasoning_text))
             logging.debug("Reasoning text:\n%s", reasoning_text)
 
-        final_text = last_assistant_message.text if last_assistant_message else ""
         cleaned = _clean_response_text(final_text, strip_thinking=True)
         return cleaned if cleaned else None
     finally:
-        if owns_provider:
-            aclose = getattr(provider, "aclose", None)
-            if aclose is not None:
-                await aclose()
+        if bundle is not None:
+            await bundle.aclose()
 
 
 def call_llm_api(
@@ -653,7 +696,7 @@ def call_llm_api(
     cache_prefix: str | None = None,
     *,
     system_prompt: str = "",
-    tools: list[AgentTool] | None = None,
+    tools: list[Tool[Any]] | None = None,
     max_turns: int | None = None,
     use_cache: bool = True,
     completion_check: Callable[[], str | None] | None = None,
@@ -662,15 +705,16 @@ def call_llm_api(
     stage: str = "",
 ) -> str | None:
     """
-    Calls the configured LLM via the Tau agent harness, with optional caching.
+    Calls the configured LLM via the Pydantic AI agent, with optional caching.
 
     The SHA-256 prompt cache is only used for single-turn calls (``use_cache``
     is ``True`` and no ``tools`` are provided). Agentic tool runs always hit
     the live provider.
 
     When ``api_settings.max_turns`` is ``0`` or omitted (and ``max_turns`` is
-    not passed explicitly), passes ``max_turns=None`` to ``AgentHarness`` for
-    unlimited turns protected by loop detection and 3-tier compaction.
+    not passed explicitly), passes ``UsageLimits(request_limit=None)`` to the
+    agent for unlimited turns protected by loop detection and 3-tier
+    compaction.
     """
     api_settings = config.get("api_settings", {})
     cache_dir = config.get("cache_dir", "api_cache")
@@ -699,7 +743,7 @@ def call_llm_api(
     for attempt in range(default_max_retries):
         try:
             response_text = asyncio.run(
-                _run_tau_agent_async(
+                _run_pydantic_agent_async(
                     prompt,
                     config,
                     system_prompt=system_prompt,

@@ -19,11 +19,11 @@ structure, copyright posture, and front/back matter dynamically from your
   (`taxonomy.md`), cross-book shared universes (sequels, prequels, parallel
   arcs, companions), the **Temporal Firewall**, and three-layer semantic entity
   deduplication (`aliases`, Create Gate, and archive-safe note merges).
-- **Tau LLM Stack (`tau-agent` / `tau-ai` / `tau-coding`)**: Supports local
-  (`llama.cpp`, Ollama, LM Studio, vLLM) and cloud providers (OpenAI, Anthropic,
-  Google Gemini, OpenRouter, Groq, Mistral, xAI, and more) with dynamic
-  `/v1/models` context-window probing, three-tier context compaction,
-  duplicate-call loop guards, and per-stage token/cost telemetry.
+- **Pydantic AI LLM Stack (`pydantic-ai-slim`)**: Supports local (`llama.cpp`,
+  Ollama, LM Studio, vLLM) and cloud providers (OpenAI, Anthropic, Google
+  Gemini, OpenRouter, Groq, Mistral, xAI, and more) with dynamic `/v1/models`
+  context-window probing, three-tier context compaction, duplicate-call loop
+  guards, and per-stage token/cost telemetry.
 - **Critic & LaTeX Self-Healing Loop**: Runs deterministic Markdown-to-LaTeX
   render checks before critique, enforces major-only targeted section revisions,
   and auto-approves minor-only nitpicks.
@@ -47,7 +47,7 @@ flowchart LR
     P1 <--> BM["Basic Memory MCP Vault"]
     P2 <--> BM
     P3 <--> BM
-    O <--> TAU["Tau Agent Harness & Providers"]
+    O <--> AGENT["Pydantic AI Agent & Model Providers"]
 ```
 
 ## Quick Start
@@ -102,8 +102,8 @@ uv sync --dev
 - [Configuration Guide](CONFIG.md) — full reference for `config.yaml`, tri-state
   matter toggles, dynamic context windows, and shared-universe vaults
 - [Technical Documentation Index](docs/README.md) — deep-dive architecture,
-  pipeline stages, Tau agent integration, Temporal Firewall, document emitter,
-  and developer testing workflows
+  pipeline stages, Pydantic AI agent integration, Temporal Firewall, document
+  emitter, and developer testing workflows
 
 ## Development & Verification
 

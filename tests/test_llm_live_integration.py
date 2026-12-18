@@ -19,8 +19,8 @@ import tempfile
 import unittest
 
 import pytest
-from tau_ai import AssistantDoneEvent, TextDeltaEvent, ThinkingDeltaEvent
-from tau_agent import UserMessage
+from pydantic_ai import Agent, AgentRunResultEvent
+from pydantic_ai.messages import PartDeltaEvent, TextPartDelta, ThinkingPartDelta
 
 from src.llm.api import call_llm_api
 from src.llm.memory_tools import (
@@ -58,7 +58,7 @@ def _live_config(temp_dir: pathlib.Path, **overrides) -> dict:
 
 
 @pytest.mark.integration
-class TestTauLiveIntegration(unittest.TestCase):
+class TestLLMLiveIntegration(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.temp_dir = pathlib.Path(self._tmp.name)
@@ -73,53 +73,57 @@ class TestTauLiveIntegration(unittest.TestCase):
     def test_live_streaming_thinking_text_and_usage(self):
         """Live qwen-chat-template streaming emits thinking + text deltas and Usage."""
         config = _live_config(self.temp_dir)
-        provider, model = build_model_provider(config)
-        try:
-            thinking_deltas = 0
-            text_deltas = 0
-            usage = None
-            final_text_parts: list[str] = []
+        bundle, model = build_model_provider(config)
+        thinking_deltas = 0
+        text_deltas = 0
+        usage = None
+        final_text_parts: list[str] = []
 
-            async def consume():
-                nonlocal thinking_deltas, text_deltas, usage
-                async for event in provider.stream_response(
-                    model=model,
-                    system="You are a helpful assistant that thinks briefly before answering.",
-                    messages=[
-                        UserMessage(
-                            content=(
-                                "Think briefly, then answer in one short sentence: "
-                                "what is 17 * 23?"
-                            )
-                        )
-                    ],
-                    tools=[],
-                ):
-                    if isinstance(event, ThinkingDeltaEvent):
-                        thinking_deltas += 1
-                    elif isinstance(event, TextDeltaEvent):
-                        text_deltas += 1
-                        final_text_parts.append(event.delta)
-                    elif isinstance(event, AssistantDoneEvent):
-                        usage = event.message.usage
+        agent: Agent[None, str] = Agent(
+            model=bundle.model,
+            instructions=(
+                "You are a helpful assistant that thinks briefly before answering."
+            ),
+            model_settings=bundle.model_settings,
+            output_type=str,
+        )
 
-            asyncio.run(consume())
+        async def consume():
+            nonlocal thinking_deltas, text_deltas, usage
+            try:
+                async with agent.run_stream_events(
+                    "Think briefly, then answer in one short sentence: what is 17 * 23?"
+                ) as events:
+                    async for event in events:
+                        if isinstance(event, PartDeltaEvent):
+                            delta = event.delta
+                            if isinstance(delta, ThinkingPartDelta):
+                                thinking_deltas += 1
+                            elif isinstance(delta, TextPartDelta):
+                                text_deltas += 1
+                                final_text_parts.append(delta.content_delta or "")
+                        elif isinstance(event, AgentRunResultEvent):
+                            usage = event.result.usage
+            finally:
+                # Close inside the same event loop that opened the
+                # connections so teardown never touches a closed loop.
+                await bundle.aclose()
 
-            # Text streaming must work...
-            self.assertGreater(text_deltas, 0)
-            self.assertTrue("".join(final_text_parts).strip())
-            # ...native Usage must be reported by the provider...
-            self.assertIsNotNone(usage)
-            self.assertGreater(usage.total_tokens, 0)
-            self.assertGreater(usage.output, 0)
-            # ...and with thinking enabled via qwen-chat-template
-            # (enable_thinking + preserve_thinking), reasoning deltas must stream.
-            self.assertGreater(thinking_deltas, 0)
-        finally:
-            asyncio.run(provider.aclose())
+        asyncio.run(consume())
+
+        # Text streaming must work...
+        self.assertGreater(text_deltas, 0)
+        self.assertTrue("".join(final_text_parts).strip())
+        # ...native Usage must be reported by the provider...
+        self.assertIsNotNone(usage)
+        self.assertGreater(usage.total_tokens, 0)
+        self.assertGreater(usage.output_tokens, 0)
+        # ...and with thinking enabled via qwen-chat-template
+        # (enable_thinking + preserve_thinking), reasoning deltas must stream.
+        self.assertGreater(thinking_deltas, 0)
 
     def test_live_multi_turn_tool_execution(self):
-        """A live AgentHarness run must execute Basic Memory bm_* tools."""
+        """A live Pydantic AI agent run must execute Basic Memory bm_* tools."""
         vault_dir = self.temp_dir / "memory_vault"
         with BasicMemoryMcpSession(
             vault_dir, semantic_search=False, book_slug="live_test_book"

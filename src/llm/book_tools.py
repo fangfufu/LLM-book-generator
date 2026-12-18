@@ -1,4 +1,4 @@
-"""Flat-schema Tau ``AgentTool`` factories for book pipeline stages."""
+"""Flat-schema ``pydantic-ai`` tool factories for book pipeline stages."""
 
 from __future__ import annotations
 
@@ -7,11 +7,10 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
-from tau_agent.messages import TextContent
-from tau_agent.tools import AgentTool, AgentToolResult
-from tau_agent.types import JSONValue
+from pydantic_ai.tools import Tool
 
 from src.constants import DEFAULT_MAX_MINOR_ISSUES
+from src.llm.tool_utils import make_flat_tool
 from src.memory.book_memory import CategorySpec, slugify_category
 from src.models import (
     BookBlueprint,
@@ -37,13 +36,13 @@ if TYPE_CHECKING:
     from src.memory.book_memory import BookMemoryStore
 
 
-def _tool_text(text: str) -> AgentToolResult:
-    return AgentToolResult(content=[TextContent(text=text)])
+def _tool_text(text: str) -> str:
+    return text
 
 
-def _tool_error(message: str) -> AgentToolResult:
+def _tool_error(message: str) -> str:
     logging.warning("Book action tool error: %s", message)
-    return _tool_text(f"Error: {message}")
+    return f"Error: {message}"
 
 
 def _strip_chapter_prefix(title: str) -> str:
@@ -72,7 +71,7 @@ def _as_str_list(value: Any) -> list[str]:
 def create_architect_tools(
     store: BookMemoryStore,
     config: Mapping[str, Any],
-) -> tuple[list[AgentTool], dict[str, Any]]:
+) -> tuple[list[Tool[Any]], dict[str, Any]]:
     """
     Creates ``define_taxonomy`` and ``save_book_blueprint`` tools for Phase 1.
     """
@@ -85,12 +84,7 @@ def create_architect_tools(
     if not isinstance(gen_params, Mapping):
         gen_params = {}
 
-    async def _define_taxonomy(
-        _call_id: str,
-        arguments: Mapping[str, JSONValue],
-        _signal: Any = None,
-        _on_update: Any = None,
-    ) -> AgentToolResult:
+    async def _define_taxonomy(arguments: Mapping[str, Any]) -> str:
         raw_cats = arguments.get("categories")
         if not isinstance(raw_cats, list) or not raw_cats:
             return _tool_error(
@@ -142,12 +136,7 @@ def create_architect_tools(
             f"Registered taxonomy with {len(merged)} categories: {folder_list}"
         )
 
-    async def _save_book_blueprint(
-        _call_id: str,
-        arguments: Mapping[str, JSONValue],
-        _signal: Any = None,
-        _on_update: Any = None,
-    ) -> AgentToolResult:
+    async def _save_book_blueprint(arguments: Mapping[str, Any]) -> str:
         raw_title = str(arguments.get("book_title") or "").strip()
         raw_tone = str(arguments.get("writing_tone") or "").strip()
         raw_form = str(arguments.get("book_form") or "").strip()
@@ -205,9 +194,8 @@ def create_architect_tools(
             f"(form='{bp.book_form}', relation='{bp.universe_relation}')."
         )
 
-    define_taxonomy_tool = AgentTool(
+    define_taxonomy_tool = make_flat_tool(
         name="define_taxonomy",
-        label="Define Knowledge Graph Taxonomy",
         description=(
             "Register 2-7 domain-appropriate categories in taxonomy.md for "
             "this book's knowledge graph (merges non-destructively in shared "
@@ -247,12 +235,11 @@ def create_architect_tools(
             "required": ["categories"],
         },
         execute_fn=_define_taxonomy,
-        execution_mode="sequential",
+        sequential=True,
     )
 
-    save_blueprint_tool = AgentTool(
+    save_blueprint_tool = make_flat_tool(
         name="save_book_blueprint",
-        label="Save Master Book Blueprint",
         description=(
             "Commit the Director-only master blueprint, pacing milestones, "
             "secrets, and book metadata (initialising book.md)."
@@ -337,7 +324,7 @@ def create_architect_tools(
             ],
         },
         execute_fn=_save_book_blueprint,
-        execution_mode="sequential",
+        sequential=True,
     )
 
     return [define_taxonomy_tool, save_blueprint_tool], state
@@ -354,7 +341,7 @@ def create_editorial_tools(
     *,
     completed_chapters: Sequence[CompletedChapter],
     next_chapter_num: int,
-) -> tuple[list[AgentTool], dict[str, Any]]:
+) -> tuple[list[Tool[Any]], dict[str, Any]]:
     """
     Creates ``plan_next_chapter`` and ``finish_book`` tools for Stage 2A.
     """
@@ -369,12 +356,7 @@ def create_editorial_tools(
     default_target_words = int(gen_params.get("target_words_per_chapter") or 2000)
     target_chapters = int(gen_params.get("target_chapters") or 0)
 
-    async def _plan_next_chapter(
-        _call_id: str,
-        arguments: Mapping[str, JSONValue],
-        _signal: Any = None,
-        _on_update: Any = None,
-    ) -> AgentToolResult:
+    async def _plan_next_chapter(arguments: Mapping[str, Any]) -> str:
         raw_title = str(arguments.get("title") or "").strip()
         title = _strip_chapter_prefix(raw_title)
         objective = str(arguments.get("objective") or "").strip()
@@ -455,12 +437,7 @@ def create_editorial_tools(
             f"sections={len(plan.sections)})."
         )
 
-    async def _finish_book(
-        _call_id: str,
-        arguments: Mapping[str, JSONValue],
-        _signal: Any = None,
-        _on_update: Any = None,
-    ) -> AgentToolResult:
+    async def _finish_book(arguments: Mapping[str, Any]) -> str:
         rationale = str(arguments.get("closing_rationale") or "").strip()
         confirm_early = bool(arguments.get("confirm_early_finish", False))
 
@@ -494,9 +471,8 @@ def create_editorial_tools(
             f"Marked manuscript complete after {len(completed_chapters)} chapter(s)."
         )
 
-    plan_tool = AgentTool(
+    plan_tool = make_flat_tool(
         name="plan_next_chapter",
-        label="Plan Next Chapter",
         description=(
             "Define the plan and structure ('continuous' or 'sectioned') for "
             f"Chapter {next_chapter_num}."
@@ -561,12 +537,11 @@ def create_editorial_tools(
             "required": ["title", "objective", "structure_mode"],
         },
         execute_fn=_plan_next_chapter,
-        execution_mode="sequential",
+        sequential=True,
     )
 
-    finish_tool = AgentTool(
+    finish_tool = make_flat_tool(
         name="finish_book",
-        label="Finish Book Manuscript",
         description=(
             "Declare that all chapters of the manuscript are complete and "
             "ready for Phase 3 publishing."
@@ -593,7 +568,7 @@ def create_editorial_tools(
             "required": ["closing_rationale"],
         },
         execute_fn=_finish_book,
-        execution_mode="sequential",
+        sequential=True,
     )
 
     return [plan_tool, finish_tool], state
@@ -611,18 +586,13 @@ def create_critic_tools(
     round_num: int,
     latex_errors: Sequence[str] = (),
     max_minor_issues: int = DEFAULT_MAX_MINOR_ISSUES,
-) -> tuple[list[AgentTool], dict[str, Any]]:
+) -> tuple[list[Tool[Any]], dict[str, Any]]:
     """Creates ``submit_critique`` with major and minor-threshold gating."""
     state: dict[str, Any] = {"critique": None}
     minor_limit = max(0, int(max_minor_issues))
     precheck_errors = tuple(str(e).strip() for e in latex_errors if str(e).strip())
 
-    async def _submit_critique(
-        _call_id: str,
-        arguments: Mapping[str, JSONValue],
-        _signal: Any = None,
-        _on_update: Any = None,
-    ) -> AgentToolResult:
+    async def _submit_critique(arguments: Mapping[str, Any]) -> str:
         raw_verdict = str(arguments.get("verdict") or "").strip().lower()
         if raw_verdict not in ("approve", "revise"):
             return _tool_error("verdict must be 'approve' or 'revise'.")
@@ -716,9 +686,8 @@ def create_critic_tools(
             f"verdict='{verdict}'{note} with {len(issues)} issue(s)."
         )
 
-    critique_tool = AgentTool(
+    critique_tool = make_flat_tool(
         name="submit_critique",
-        label="Submit Chapter Critique",
         description=(
             "Submit structured critique verdict ('approve' or 'revise') and "
             "actionable issues for the current chapter."
@@ -768,7 +737,7 @@ def create_critic_tools(
             "required": ["verdict", "overall_assessment"],
         },
         execute_fn=_submit_critique,
-        execution_mode="sequential",
+        sequential=True,
     )
 
     return [critique_tool], state
@@ -785,7 +754,7 @@ def create_publishing_tools(
     *,
     chapter_nums: Sequence[int],
     matter_overrides: Mapping[str, Any],
-) -> tuple[list[AgentTool], dict[str, Any]]:
+) -> tuple[list[Tool[Any]], dict[str, Any]]:
     """
     Creates ``set_book_structure`` and ``set_publishing_plan`` for Stage 3A.
     """
@@ -808,12 +777,7 @@ def create_publishing_tools(
             return val
         return bool(agent_val)
 
-    async def _set_book_structure(
-        _call_id: str,
-        arguments: Mapping[str, JSONValue],
-        _signal: Any = None,
-        _on_update: Any = None,
-    ) -> AgentToolResult:
+    async def _set_book_structure(arguments: Mapping[str, Any]) -> str:
         use_parts = bool(arguments.get("use_parts", False))
         raw_parts = arguments.get("parts") or []
         parts: list[PartPlan] = []
@@ -894,12 +858,7 @@ def create_publishing_tools(
             f"title_overrides={len(structure.chapter_title_overrides)})."
         )
 
-    async def _set_publishing_plan(
-        _call_id: str,
-        arguments: Mapping[str, JSONValue],
-        _signal: Any = None,
-        _on_update: Any = None,
-    ) -> AgentToolResult:
+    async def _set_publishing_plan(arguments: Mapping[str, Any]) -> str:
         cfg_subtitle = str(gen_params.get("book_subtitle") or "").strip()
         agent_subtitle = str(arguments.get("book_subtitle") or "").strip()
         final_subtitle = cfg_subtitle or agent_subtitle
@@ -972,9 +931,8 @@ def create_publishing_tools(
             f"copyright_mode='{plan.copyright_mode}')."
         )
 
-    structure_tool = AgentTool(
+    structure_tool = make_flat_tool(
         name="set_book_structure",
-        label="Set Book Structure & Parts",
         description=(
             "Group chapters contiguously into Parts/Acts (or leave ungrouped) "
             "and optionally harmonise chapter display titles."
@@ -1020,12 +978,11 @@ def create_publishing_tools(
             "required": ["use_parts"],
         },
         execute_fn=_set_book_structure,
-        execution_mode="sequential",
+        sequential=True,
     )
 
-    pub_tool = AgentTool(
+    pub_tool = make_flat_tool(
         name="set_publishing_plan",
-        label="Set Publishing Plan",
         description=(
             "Select book subtitle, copyright disclaimer mode, and front/back "
             "matter elements."
@@ -1067,7 +1024,7 @@ def create_publishing_tools(
             ],
         },
         execute_fn=_set_publishing_plan,
-        execution_mode="sequential",
+        sequential=True,
     )
 
     return [structure_tool, pub_tool], state
@@ -1078,16 +1035,11 @@ def create_publishing_tools(
 # ---------------------------------------------------------------------------
 
 
-def create_overall_reviewer_tools() -> tuple[list[AgentTool], dict[str, Any]]:
+def create_overall_reviewer_tools() -> tuple[list[Tool[Any]], dict[str, Any]]:
     """Creates ``submit_marketing_blurb`` for the post-generation reviewer."""
     state: dict[str, Any] = {"overall_review": "", "blurb": None}
 
-    async def _submit_marketing_blurb(
-        _call_id: str,
-        arguments: Mapping[str, JSONValue],
-        _signal: Any = None,
-        _on_update: Any = None,
-    ) -> AgentToolResult:
+    async def _submit_marketing_blurb(arguments: Mapping[str, Any]) -> str:
         blurb = str(arguments.get("blurb") or "").strip()
         if not blurb:
             return _tool_error("submit_marketing_blurb requires non-empty 'blurb'.")
@@ -1096,9 +1048,8 @@ def create_overall_reviewer_tools() -> tuple[list[AgentTool], dict[str, Any]]:
         state["blurb"] = blurb
         return _tool_text("Marketing blurb recorded.")
 
-    blurb_tool = AgentTool(
+    blurb_tool = make_flat_tool(
         name="submit_marketing_blurb",
-        label="Submit Marketing Blurb",
         description=(
             "Submit the post-generation overall review notes and polished "
             "marketing blurb for the completed book."
@@ -1125,7 +1076,7 @@ def create_overall_reviewer_tools() -> tuple[list[AgentTool], dict[str, Any]]:
             "required": ["blurb"],
         },
         execute_fn=_submit_marketing_blurb,
-        execution_mode="sequential",
+        sequential=True,
     )
 
     return [blurb_tool], state
@@ -1140,18 +1091,13 @@ def create_global_review_tools(
     *,
     chapter_nums: Sequence[int],
     max_chapters_to_edit: int = 5,
-) -> tuple[list[AgentTool], dict[str, Any]]:
+) -> tuple[list[Tool[Any]], dict[str, Any]]:
     """Creates ``submit_global_review`` for Phase 3A global manuscript review."""
     state: dict[str, Any] = {"report": None}
     valid_chapters = {int(num) for num in chapter_nums}
     cap = max(0, int(max_chapters_to_edit))
 
-    async def _submit_global_review(
-        _call_id: str,
-        arguments: Mapping[str, JSONValue],
-        _signal: Any = None,
-        _on_update: Any = None,
-    ) -> AgentToolResult:
+    async def _submit_global_review(arguments: Mapping[str, Any]) -> str:
         raw_verdict = str(arguments.get("verdict") or "").strip().lower()
         if raw_verdict not in ("approve", "revise"):
             return _tool_error("verdict must be 'approve' or 'revise'.")
@@ -1230,9 +1176,8 @@ def create_global_review_tools(
             f"requests={len(requests)}, chapters={distinct_chs}."
         )
 
-    review_tool = AgentTool(
+    review_tool = make_flat_tool(
         name="submit_global_review",
-        label="Submit Global Review",
         description=(
             "Submit the post-generation global manuscript review, strengths, "
             "and optional targeted change requests."
@@ -1282,7 +1227,7 @@ def create_global_review_tools(
             "required": ["verdict", "overall_assessment"],
         },
         execute_fn=_submit_global_review,
-        execution_mode="sequential",
+        sequential=True,
     )
 
     return [review_tool], state

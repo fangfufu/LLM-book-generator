@@ -1,19 +1,19 @@
 # LLM Book Generator Documentation
 
 Technical reference for the unified, domain-agnostic agentic pipeline, its Basic
-Memory knowledge graph, Tau harness controls, and document emitter.
+Memory knowledge graph, Pydantic AI agent controls, and document emitter.
 
 ## Reading Map
 
-| Document                                               | Scope                                                                                |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------------ |
-| [Project Overview](../README.md)                       | Installation, CLI/GUI quick start, and top-level architecture                        |
-| [Configuration Reference](../CONFIG.md)                | Exhaustive reference for `config.yaml` and validation rules                          |
-| [System Architecture](architecture.md)                 | Module inventory, data flow, and typed immutable models                              |
-| [Unified Generation Flow](book-generation-flow.md)     | Phase 1–3 lifecycle, targeted section revision, Temporal Firewall, and resumption    |
-| [LLM & Agent Layer](llm-and-agent-layer.md)            | Tau harness, `/v1/models` context detection, 3-tier compaction, tools, and telemetry |
-| [Document Processing & Emission](document-pipeline.md) | Markdown/LaTeX preprocessing, `src/emitter/` package, TOC, and Part dividers         |
-| [Testing & Development](testing-and-development.md)    | Offline suites, MCP integration tests, `prek` quality gates, and conventions         |
+| Document                                               | Scope                                                                                      |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| [Project Overview](../README.md)                       | Installation, CLI/GUI quick start, and top-level architecture                              |
+| [Configuration Reference](../CONFIG.md)                | Exhaustive reference for `config.yaml` and validation rules                                |
+| [System Architecture](architecture.md)                 | Module inventory, data flow, and typed immutable models                                    |
+| [Unified Generation Flow](book-generation-flow.md)     | Phase 1–3 lifecycle, targeted section revision, Temporal Firewall, and resumption          |
+| [LLM & Agent Layer](llm-and-agent-layer.md)            | Pydantic AI agent, `/v1/models` context detection, 3-tier compaction, tools, and telemetry |
+| [Document Processing & Emission](document-pipeline.md) | Markdown/LaTeX preprocessing, `src/emitter/` package, TOC, and Part dividers               |
+| [Testing & Development](testing-and-development.md)    | Offline suites, MCP integration tests, `prek` quality gates, and conventions               |
 
 ## Core Entry Points
 

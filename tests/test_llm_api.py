@@ -1,4 +1,4 @@
-"""Offline unit tests for Tau LLM API, provider probing, compaction, and telemetry."""
+"""Offline unit tests for the Pydantic AI LLM API, provider probing, compaction, and telemetry."""
 
 from __future__ import annotations
 
@@ -7,44 +7,34 @@ import contextlib
 import io
 import json
 import pathlib
+import stat
 import tempfile
 import unittest
+from typing import Any
 from unittest.mock import MagicMock, patch
 
-from tau_agent import (
-    AssistantMessage,
-    TextContent,
-    ToolCall,
-    Usage,
-    UsageCost,
+import httpx2
+from pydantic_ai import UsageLimits
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ToolReturnPart,
+    UserPromptPart,
 )
-from tau_agent.harness import AgentHarness
-from tau_ai import (
-    AssistantDoneEvent,
-    AssistantErrorEvent,
-    AssistantStartEvent,
-    FakeProvider,
-    TextDeltaEvent,
-    ThinkingDeltaEvent,
-)
-from tau_ai.openai_compatible import _apply_chat_reasoning
-from tau_coding.context_window import COMPACTION_SUMMARY_PREFIX
-from tau_coding.credentials import FileCredentialStore
-from tau_coding.provider_config import (
-    ProviderConfigError,
-    provider_config_from_catalog_entry,
-)
-from tau_coding.provider_runtime import create_model_provider
 
 from src.llm.api import (
     _clean_response_text,
-    _run_tau_agent_async,
+    _run_pydantic_agent_async,
     call_llm_api,
     get_cache_path,
     load_from_cache,
     save_to_cache,
 )
+from src.llm.compaction import COMPACTION_SUMMARY_PREFIX, tool_return_text
+from src.llm.credentials import CredentialStoreError, FileCredentialStore
 from src.llm.provider import (
+    _apply_chat_reasoning_extra_body,
+    _strip_authorization_header,
     build_model_provider,
     detect_context_window,
     get_available_provider_names,
@@ -54,78 +44,14 @@ from src.llm.provider import (
     verify_provider_connection,
 )
 from src.llm.telemetry import RunTelemetry, format_telemetry_summary
-
-
-def _partial() -> AssistantMessage:
-    return AssistantMessage(content=[])
-
-
-def _text_stream(
-    text: str,
-    reasoning: str = "",
-    *,
-    input_tokens: int = 11,
-    output_tokens: int = 7,
-) -> list:
-    events = [AssistantStartEvent(partial=_partial())]
-    if reasoning:
-        events.append(
-            ThinkingDeltaEvent(content_index=0, delta=reasoning, partial=_partial())
-        )
-    events.append(TextDeltaEvent(content_index=0, delta=text, partial=_partial()))
-    events.append(
-        AssistantDoneEvent(
-            reason="stop",
-            message=AssistantMessage(
-                content=[TextContent(text=text)],
-                stop_reason="stop",
-                usage=Usage(
-                    input=input_tokens,
-                    output=output_tokens,
-                    reasoning=3,
-                    total_tokens=input_tokens + output_tokens + 3,
-                    cost=UsageCost(total=0.00042),
-                ),
-            ),
-        )
-    )
-    return events
-
-
-def _tool_call_stream(
-    tool_name: str,
-    arguments: dict,
-    call_id: str = "call_1",
-    *,
-    input_tokens: int = 10,
-) -> list:
-    message = AssistantMessage(
-        content=[ToolCall(id=call_id, name=tool_name, arguments=arguments)],
-        stop_reason="toolUse",
-        usage=Usage(
-            input=input_tokens,
-            output=5,
-            total_tokens=input_tokens + 5,
-            cost=UsageCost(total=0.0001),
-        ),
-    )
-    return [
-        AssistantStartEvent(partial=_partial()),
-        AssistantDoneEvent(reason="toolUse", message=message),
-    ]
-
-
-def _error_stream(reason: str = "error") -> list:
-    return [
-        AssistantErrorEvent(
-            reason=reason,
-            error=AssistantMessage(
-                content=[],
-                stop_reason="error",
-                error_message="simulated failure",
-            ),
-        )
-    ]
+from src.llm.tool_utils import make_flat_tool
+from tests.llm_test_helpers import (
+    error_turn,
+    make_fake_bundle,
+    make_scripted_model,
+    text_turn,
+    tool_call_turn,
+)
 
 
 class TestCleanResponseText(unittest.TestCase):
@@ -172,6 +98,46 @@ class TestPromptCache(unittest.TestCase):
         self.assertIsNone(load_from_cache("nope", str(self.cache_dir), None))
 
 
+class TestCredentialStore(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.temp_dir.name)
+        self.credentials_file = self.root / "tau_credentials.json"
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_set_get_delete_roundtrip_with_0600_permissions(self):
+        store = FileCredentialStore(path=self.credentials_file)
+        store.set("llama_cpp", "sk-test")
+        self.assertEqual(store.get("llama_cpp"), "sk-test")
+        mode = stat.S_IMODE(self.credentials_file.stat().st_mode)
+        self.assertEqual(mode, 0o600)
+        store.delete("llama_cpp")
+        self.assertIsNone(store.get("llama_cpp"))
+        self.assertEqual(store.names(), ())
+
+    def test_legacy_api_key_dict_compatibility(self):
+        self.credentials_file.write_text(
+            json.dumps({"openai": {"type": "api_key", "key": "sk-legacy"}}),
+            encoding="utf-8",
+        )
+        store = FileCredentialStore(path=self.credentials_file)
+        self.assertEqual(store.get("openai"), "sk-legacy")
+        self.assertEqual(store.names(prefix="o"), ("openai",))
+
+    def test_empty_name_or_value_rejected(self):
+        store = FileCredentialStore(path=self.credentials_file)
+        with self.assertRaises(CredentialStoreError):
+            store.set("  ", "sk-test")
+        with self.assertRaises(CredentialStoreError):
+            store.set("llama_cpp", "   ")
+
+    def test_explicit_path_required(self):
+        with self.assertRaises(TypeError):
+            FileCredentialStore()
+
+
 class TestProviderHelpers(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -212,17 +178,15 @@ class TestProviderHelpers(unittest.TestCase):
             "https://api.example.com/v1",
         )
 
-    def test_get_credential_store_uses_project_file_not_tau_home(self):
+    def test_get_credential_store_uses_project_file(self):
         config = self._config()
         store = get_credential_store(config)
         self.assertEqual(store.path, self.credentials_file)
-        with patch(
-            "tau_coding.credentials.credentials_path",
-            side_effect=AssertionError("~/.tau/ must not be used"),
-        ):
-            store2 = get_credential_store(config)
-            store2.set("llama_cpp", "sk-test")
-            self.assertEqual(store2.get("llama_cpp"), "sk-test")
+        store.set("llama_cpp", "sk-test")
+        self.assertEqual(
+            FileCredentialStore(path=self.credentials_file).get("llama_cpp"),
+            "sk-test",
+        )
 
     def test_get_credential_store_default_path(self):
         config = {"api_settings": {"provider": "llama_cpp"}}
@@ -254,40 +218,47 @@ class TestProviderHelpers(unittest.TestCase):
         self.assertIn("huggingface", names)
 
     def test_local_provider_alias_normalization(self):
-        provider, model = build_model_provider(
+        bundle, model = build_model_provider(
             self._config(provider="llama.cpp", base_url="http://localhost:11434")
         )
         try:
             self.assertEqual(model, "qwen4:Q8")
-            self.assertEqual(provider._config.base_url, "http://localhost:11434/v1")
+            self.assertEqual(
+                bundle.config_snapshot["base_url"], "http://localhost:11434/v1"
+            )
         finally:
-            asyncio.run(provider.aclose())
+            asyncio.run(bundle.aclose())
 
     def test_local_provider_omits_authorization_header_without_key(self):
-        provider, _ = build_model_provider(
+        bundle, _ = build_model_provider(
             self._config(base_url="http://localhost:11434/v1")
         )
         try:
-            config = provider._config
-            self.assertTrue(config.omit_authorization_header)
-            self.assertEqual(config.api_key, "")
-            self.assertFalse(config.infer_api_from_model)
-            self.assertEqual(dict(config.compat), {"supportsStore": False})
+            self.assertTrue(bundle.config_snapshot["omit_authorization_header"])
+            hooks = bundle.http_client._event_hooks.get("request", [])
+            self.assertTrue(hooks)
         finally:
-            asyncio.run(provider.aclose())
+            asyncio.run(bundle.aclose())
+
+    def test_authorization_header_stripped_by_request_hook(self):
+        request = httpx2.Request(
+            "POST",
+            "http://localhost:11434/v1/chat/completions",
+            headers={"Authorization": "Bearer no-key"},
+        )
+        asyncio.run(_strip_authorization_header(request))
+        self.assertNotIn("authorization", request.headers)
 
     def test_local_provider_includes_key_when_stored(self):
         FileCredentialStore(path=self.credentials_file).set("llama_cpp", "sk-local")
-        provider, _ = build_model_provider(self._config())
+        bundle, _ = build_model_provider(self._config())
         try:
-            config = provider._config
-            self.assertFalse(config.omit_authorization_header)
-            self.assertEqual(config.api_key, "sk-local")
+            self.assertFalse(bundle.config_snapshot["omit_authorization_header"])
         finally:
-            asyncio.run(provider.aclose())
+            asyncio.run(bundle.aclose())
 
     def test_local_provider_thinking_configuration(self):
-        provider, _ = build_model_provider(
+        bundle, _ = build_model_provider(
             self._config(
                 thinking_level="low",
                 thinking_format="qwen-chat-template",
@@ -298,49 +269,96 @@ class TestProviderHelpers(unittest.TestCase):
             )
         )
         try:
-            config = provider._config
-            self.assertEqual(config.thinking_format, "qwen-chat-template")
-            self.assertEqual(config.reasoning_effort, "low")
-            self.assertEqual(config.max_tokens, 16384)
-            self.assertEqual(config.timeout_seconds, 180.0)
-            self.assertEqual(config.max_retries, 10)
-            self.assertEqual(config.max_retry_delay_seconds, 5.0)
+            snapshot = bundle.config_snapshot
+            self.assertEqual(snapshot["thinking_format"], "qwen-chat-template")
+            self.assertIsNone(snapshot["reasoning_effort"])
+            self.assertEqual(
+                snapshot["extra_body"]["chat_template_kwargs"],
+                {"enable_thinking": True, "preserve_thinking": True},
+            )
+            self.assertEqual(snapshot["max_tokens"], 16384)
+            self.assertEqual(snapshot["timeout_seconds"], 180.0)
         finally:
-            asyncio.run(provider.aclose())
+            asyncio.run(bundle.aclose())
 
         for level in ("off", ""):
-            provider_off, _ = build_model_provider(self._config(thinking_level=level))
+            bundle_off, _ = build_model_provider(
+                self._config(thinking_level=level, thinking_format="qwen-chat-template")
+            )
             try:
-                self.assertIsNone(provider_off._config.reasoning_effort)
+                self.assertIsNone(bundle_off.config_snapshot["reasoning_effort"])
+                self.assertEqual(
+                    bundle_off.config_snapshot["extra_body"],
+                    {
+                        "chat_template_kwargs": {
+                            "enable_thinking": False,
+                            "preserve_thinking": True,
+                        }
+                    },
+                )
             finally:
-                asyncio.run(provider_off.aclose())
+                asyncio.run(bundle_off.aclose())
+
+        # Default "openai" format with reasoning disabled sends no knobs.
+        bundle_plain, _ = build_model_provider(self._config(thinking_level="off"))
+        try:
+            self.assertEqual(bundle_plain.config_snapshot["extra_body"], {})
+            self.assertIsNone(bundle_plain.config_snapshot["reasoning_effort"])
+        finally:
+            asyncio.run(bundle_plain.aclose())
+
+    def test_local_provider_openai_reasoning_effort(self):
+        bundle, _ = build_model_provider(
+            self._config(thinking_level="high", thinking_format="openai")
+        )
+        try:
+            self.assertEqual(bundle.config_snapshot["reasoning_effort"], "high")
+            settings = bundle.model_settings or {}
+            self.assertEqual(settings.get("openai_reasoning_effort"), "high")
+        finally:
+            asyncio.run(bundle.aclose())
 
     def test_qwen_chat_template_payload_generation(self):
-        payload_on: dict = {}
-        _apply_chat_reasoning(
-            payload_on,
-            reasoning_effort="low",
-            reasoning_effort_parameter="reasoning_effort",
-            thinking_format="qwen-chat-template",
-            include_reasoning_effort_none=False,
+        effort_on, extra_on = _apply_chat_reasoning_extra_body(
+            "low", "qwen-chat-template"
         )
+        self.assertIsNone(effort_on)
         self.assertEqual(
-            payload_on["chat_template_kwargs"],
+            extra_on["chat_template_kwargs"],
             {"enable_thinking": True, "preserve_thinking": True},
         )
 
-        payload_off: dict = {}
-        _apply_chat_reasoning(
-            payload_off,
-            reasoning_effort=None,
-            reasoning_effort_parameter="reasoning_effort",
-            thinking_format="qwen-chat-template",
-            include_reasoning_effort_none=False,
+        effort_off, extra_off = _apply_chat_reasoning_extra_body(
+            "off", "qwen-chat-template"
         )
+        self.assertIsNone(effort_off)
         self.assertEqual(
-            payload_off["chat_template_kwargs"],
+            extra_off["chat_template_kwargs"],
             {"enable_thinking": False, "preserve_thinking": True},
         )
+
+    def test_other_reasoning_payload_formats(self):
+        _, deepseek_on = _apply_chat_reasoning_extra_body("low", "deepseek")
+        self.assertEqual(deepseek_on["thinking"], {"type": "enabled"})
+        self.assertEqual(deepseek_on["reasoning_effort"], "low")
+
+        _, deepseek_off = _apply_chat_reasoning_extra_body("off", "deepseek")
+        self.assertEqual(deepseek_off["thinking"], {"type": "disabled"})
+        self.assertNotIn("reasoning_effort", deepseek_off)
+
+        _, qwen = _apply_chat_reasoning_extra_body("medium", "qwen")
+        self.assertEqual(qwen["enable_thinking"], True)
+
+        _, openrouter = _apply_chat_reasoning_extra_body("high", "openrouter")
+        self.assertEqual(openrouter["reasoning"], {"effort": "high"})
+
+        _, together = _apply_chat_reasoning_extra_body("high", "together")
+        self.assertEqual(together["reasoning"], {"enabled": True})
+        self.assertEqual(together["reasoning_effort"], "high")
+
+        effort, extra = _apply_chat_reasoning_extra_body("xhigh", "openai")
+        self.assertEqual(effort, "xhigh")
+        self.assertEqual(extra, {})
 
     def test_invalid_thinking_level_rejected(self):
         with self.assertRaises(ValueError):
@@ -356,18 +374,14 @@ class TestProviderHelpers(unittest.TestCase):
         store.set("openai", "sk-openai-test")
         store.set("anthropic", "sk-ant-test")
         store.set("google", "gemini-test")
-        with patch(
-            "tau_coding.credentials.credentials_path",
-            side_effect=AssertionError("~/.tau/ must not be used"),
-        ):
-            for provider_name in ("openai", "anthropic", "google"):
-                provider, model = build_model_provider(
-                    self._config(provider=provider_name, model="")
-                )
-                try:
-                    self.assertTrue(model)
-                finally:
-                    asyncio.run(provider.aclose())
+        for provider_name in ("openai", "anthropic", "google"):
+            bundle, model = build_model_provider(
+                self._config(provider=provider_name, model="")
+            )
+            try:
+                self.assertTrue(model)
+            finally:
+                asyncio.run(bundle.aclose())
 
     def test_catalog_provider_missing_key_raises(self):
         with patch.dict(
@@ -381,22 +395,13 @@ class TestProviderHelpers(unittest.TestCase):
 
     def test_catalog_provider_custom_model_id(self):
         FileCredentialStore(path=self.credentials_file).set("openai", "sk-test")
-        provider, model = build_model_provider(
+        bundle, model = build_model_provider(
             self._config(provider="openai", model="gpt-99-unlisted-custom")
         )
         try:
             self.assertEqual(model, "gpt-99-unlisted-custom")
         finally:
-            asyncio.run(provider.aclose())
-
-    def test_catalog_provider_model_validation_still_applies(self):
-        FileCredentialStore(path=self.credentials_file).set("openai", "sk-test")
-        store = get_credential_store(self._config(provider="openai"))
-        cfg = provider_config_from_catalog_entry("openai")
-        with self.assertRaises(ProviderConfigError):
-            create_model_provider(
-                cfg, credential_store=store, model="totally-unlisted-model"
-            )
+            asyncio.run(bundle.aclose())
 
     def test_verify_provider_connection_local_unreachable(self):
         config = self._config(
@@ -443,7 +448,7 @@ class TestProviderHelpers(unittest.TestCase):
             return m
 
         with patch(
-            "src.llm.provider.httpx.get",
+            "src.llm.provider.httpx2.get",
             return_value=_resp(200, {"default_generation_settings": {"n_ctx": 49152}}),
         ):
             cw, src = detect_context_window(
@@ -453,7 +458,7 @@ class TestProviderHelpers(unittest.TestCase):
             self.assertIn("/props", src)
 
         with patch(
-            "src.llm.provider.httpx.get",
+            "src.llm.provider.httpx2.get",
             side_effect=[
                 _resp(404, {}),
                 _resp(200, [{"id": 0, "n_ctx": 16384}]),
@@ -472,7 +477,7 @@ class TestProviderHelpers(unittest.TestCase):
             "parameters": "temperature 0.7\nnum_ctx 24576",
             "model_info": {"qwen.context_length": 32768},
         }
-        with patch("src.llm.provider.httpx.post", return_value=m):
+        with patch("src.llm.provider.httpx2.post", return_value=m):
             cw, src = detect_context_window(
                 self._config(provider="ollama", base_url="http://localhost:11434/v1")
             )
@@ -487,7 +492,7 @@ class TestProviderHelpers(unittest.TestCase):
         self.assertIn("fallback", src_fb)
 
 
-class TestRunTauAgentAsync(unittest.TestCase):
+class TestRunPydanticAgentAsync(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self.temp_dir.name)
@@ -506,78 +511,89 @@ class TestRunTauAgentAsync(unittest.TestCase):
         return {"api_settings": api_settings, "cache_dir": str(self.root)}
 
     def test_single_turn_streaming_with_thinking(self):
-        fake = FakeProvider([_text_stream("Once upon a time.", reasoning="Hmm...")])
+        model, _ = make_scripted_model(
+            [
+                text_turn(
+                    "Once upon a time.",
+                    reasoning="Hmm...",
+                    input_tokens=11,
+                    output_tokens=7,
+                    reasoning_tokens=3,
+                )
+            ]
+        )
         telemetry = RunTelemetry()
         result = asyncio.run(
-            _run_tau_agent_async(
+            _run_pydantic_agent_async(
                 "Write a story.",
                 self._config(),
-                provider_override=fake,
+                model_override=model,
                 telemetry=telemetry,
                 stage="writer",
             )
         )
         self.assertEqual(result, "Once upon a time.")
         self.assertEqual(telemetry.total_calls, 1)
-        self.assertEqual(telemetry.stages["writer"].input_tokens, 11)
+        writer = telemetry.stages["writer"]
+        self.assertEqual(writer.input_tokens, 11)
+        self.assertEqual(writer.output_tokens, 7)
+        self.assertEqual(writer.reasoning_tokens, 3)
         self.assertIn("writer", format_telemetry_summary(telemetry))
 
-    def test_system_prompt_passed_to_harness(self):
-        fake = FakeProvider([_text_stream("Hello!")])
+    def test_system_prompt_passed_to_model(self):
+        model, _ = make_scripted_model([text_turn("Hello!")])
         asyncio.run(
-            _run_tau_agent_async(
+            _run_pydantic_agent_async(
                 "Hi.",
                 self._config(),
                 system_prompt="You are a novelist.",
-                provider_override=fake,
+                model_override=model,
             )
         )
-        _, system, _, _ = fake.calls[0]
-        self.assertEqual(system, "You are a novelist.")
+        self.assertIn("You are a novelist.", model.instructions_seen)
 
     def test_defensive_cleaning_of_stray_thinking_tokens(self):
-        fake = FakeProvider(
-            [_text_stream("<think>Hidden deliberation</think>Real chapter text.")]
+        model, _ = make_scripted_model(
+            [text_turn("<think>Hidden deliberation</think>Real chapter text.")]
         )
         result = asyncio.run(
-            _run_tau_agent_async("Write.", self._config(), provider_override=fake)
+            _run_pydantic_agent_async("Write.", self._config(), model_override=model)
         )
         self.assertEqual(result, "Real chapter text.")
 
-    def test_assistant_error_event_raises(self):
-        fake = FakeProvider([_error_stream()])
+    def test_model_error_raises(self):
+        model, _ = make_scripted_model([error_turn()])
         with self.assertRaises(RuntimeError) as ctx:
             asyncio.run(
-                _run_tau_agent_async("Write.", self._config(), provider_override=fake)
+                _run_pydantic_agent_async(
+                    "Write.", self._config(), model_override=model
+                )
             )
         self.assertIn("simulated failure", str(ctx.exception))
 
     def test_multi_turn_tool_execution_and_completion_nudge(self):
-        from tau_agent import AgentTool, AgentToolResult
-
         done = {"ok": False}
 
-        async def finish_fn(tool_call_id, arguments, signal=None, on_update=None):
+        async def commit_fn(arguments):
             done["ok"] = True
-            return AgentToolResult(content=[TextContent(text="committed")])
+            return "committed"
 
-        tool = AgentTool(
+        tool = make_flat_tool(
             name="commit_step",
-            label="Commit",
             description="Commits step.",
             parameters={"type": "object", "properties": {}},
-            execute_fn=finish_fn,
+            execute_fn=commit_fn,
         )
         # First turn forgets to call commit_step; nudge recovers it!
-        fake = FakeProvider(
+        model, _ = make_scripted_model(
             [
-                _text_stream("Thinking aloud without calling tool."),
-                _tool_call_stream("commit_step", {}),
-                _text_stream("Done properly."),
+                text_turn("Thinking aloud without calling tool."),
+                tool_call_turn("commit_step", {}),
+                text_turn("Done properly."),
             ]
         )
         result = asyncio.run(
-            _run_tau_agent_async(
+            _run_pydantic_agent_async(
                 "Commit.",
                 self._config(),
                 tools=[tool],
@@ -585,145 +601,170 @@ class TestRunTauAgentAsync(unittest.TestCase):
                     None if done["ok"] else "Please call commit_step now."
                 ),
                 max_nudges=2,
-                provider_override=fake,
+                model_override=model,
             )
         )
         self.assertTrue(done["ok"])
         self.assertEqual(result, "Done properly.")
-        self.assertEqual(len(fake.calls), 3)
+        self.assertEqual(len(model.calls), 3)
 
     def test_duplicate_tool_call_loop_detector(self):
-        from tau_agent import AgentTool, AgentToolResult
+        async def search_fn(arguments):
+            return "result"
 
-        async def search_fn(tool_call_id, arguments, signal=None, on_update=None):
-            return AgentToolResult(content=[TextContent(text="result")])
-
-        tool = AgentTool(
+        tool = make_flat_tool(
             name="bm_search",
-            label="Search",
             description="Search.",
             parameters={"type": "object", "properties": {}},
             execute_fn=search_fn,
         )
-        fake = FakeProvider(
+        model, _ = make_scripted_model(
             [
-                _tool_call_stream("bm_search", {"query": "same"}, "c1"),
-                _tool_call_stream("bm_search", {"query": "same"}, "c2"),
-                _tool_call_stream("bm_search", {"query": "same"}, "c3"),
-                _text_stream("Stopped repeating."),
+                tool_call_turn("bm_search", {"query": "same"}, "c1"),
+                tool_call_turn("bm_search", {"query": "same"}, "c2"),
+                tool_call_turn("bm_search", {"query": "same"}, "c3"),
+                text_turn("Stopped repeating."),
             ]
         )
         result = asyncio.run(
-            _run_tau_agent_async(
+            _run_pydantic_agent_async(
                 "Search.",
                 self._config(),
                 tools=[tool],
                 max_turns=None,
-                provider_override=fake,
+                model_override=model,
             )
         )
         self.assertEqual(result, "Stopped repeating.")
-        # On the 4th call (after c3 was intercepted), toolResult contains LOOP_DETECTED.
-        last_msgs = fake.calls[-1][2]
-        tool_texts = [m.text for m in last_msgs if m.role == "toolResult"]
-        self.assertTrue(any("LOOP_DETECTED" in t for t in tool_texts))
+        # On the 3rd identical call the guard intercepts with LOOP_DETECTED,
+        # so the 4th model request sees it as a tool result.
+        last_msgs: list[ModelMessage] = model.calls[-1]
+        tool_texts = [
+            part.content
+            for msg in last_msgs
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        self.assertTrue(any("LOOP_DETECTED" in str(t) for t in tool_texts))
 
-    def test_tiered_context_compaction_and_read_gate(self):
-        from tau_agent import AgentTool, AgentToolResult
+    def test_tier1_context_pruning(self):
+        small_payload = "X" * 1200
 
-        big_payload = "X" * 1000
+        async def read_fn(arguments):
+            return small_payload
 
-        async def read_fn(tool_call_id, arguments, signal=None, on_update=None):
-            return AgentToolResult(content=[TextContent(text=big_payload)])
+        async def plan_fn(arguments):
+            return "saved"
 
-        async def write_fn(tool_call_id, arguments, signal=None, on_update=None):
-            return AgentToolResult(content=[TextContent(text="saved")])
-
-        bm_read = AgentTool(
+        bm_read = make_flat_tool(
             name="bm_read",
-            label="Read",
             description="Read.",
             parameters={"type": "object", "properties": {}},
             execute_fn=read_fn,
         )
-        plan_tool = AgentTool(
+        plan_tool = make_flat_tool(
             name="plan_next_chapter",
-            label="Plan",
             description="Plan.",
             parameters={"type": "object", "properties": {}},
-            execute_fn=write_fn,
+            execute_fn=plan_fn,
         )
 
-        # Tier 1 (>= 70% of 1000 = 700) across 3 turns prunes earliest toolResult
+        # Tier 1 (>= 70% of 1000 = 700) on the 4th request prunes the
+        # earliest tool result while keeping the last two turns intact.
         cfg_t1 = self._config(context_window=1000)
-        fake_t1 = FakeProvider(
+        model, _ = make_scripted_model(
             [
-                _tool_call_stream("bm_read", {"id": "1"}, "c1", input_tokens=200),
-                _tool_call_stream("bm_read", {"id": "2"}, "c2", input_tokens=300),
-                _tool_call_stream("bm_read", {"id": "3"}, "c3", input_tokens=760),
-                _text_stream("Finished with Tier 1 pruning."),
+                tool_call_turn("bm_read", {"id": "1"}, "c1", input_tokens=200),
+                tool_call_turn("bm_read", {"id": "2"}, "c2", input_tokens=300),
+                tool_call_turn("bm_read", {"id": "3"}, "c3", input_tokens=760),
+                text_turn("Finished with Tier 1 pruning."),
             ]
         )
         res_t1 = asyncio.run(
-            _run_tau_agent_async(
+            _run_pydantic_agent_async(
                 "Initial prompt.",
                 cfg_t1,
                 tools=[bm_read, plan_tool],
-                provider_override=fake_t1,
+                model_override=model,
             )
         )
         self.assertEqual(res_t1, "Finished with Tier 1 pruning.")
-        msgs_after_t1 = fake_t1.calls[-1][2]
-        self.assertEqual(msgs_after_t1[0].text, "Initial prompt.")
+        msgs_after_t1 = model.calls[-1]
+        self.assertEqual(str(msgs_after_t1[0].parts[0].content), "Initial prompt.")
         self.assertTrue(
             any(
-                "[Compacted earlier bm_read result" in getattr(m, "text", "")
-                for m in msgs_after_t1
+                "[Compacted earlier bm_read result" in tool_return_text(part.content)
+                for msg in msgs_after_t1
+                for part in getattr(msg, "parts", [])
+                if isinstance(part, ToolReturnPart)
             )
         )
 
-        # Tier 2 (>= 85% of 1000 = 850) + Tier 3 read gate
+    def test_tier2_compaction_and_read_gate(self):
+        def _payload(arguments):
+            return "X" * (1200 if arguments.get("id") in ("a", "b") else 4000)
+
+        async def read_fn(arguments):
+            return _payload(arguments)
+
+        async def plan_fn(arguments):
+            return "saved"
+
+        bm_read = make_flat_tool(
+            name="bm_read",
+            description="Read.",
+            parameters={"type": "object", "properties": {}},
+            execute_fn=read_fn,
+        )
+        plan_tool = make_flat_tool(
+            name="plan_next_chapter",
+            description="Plan.",
+            parameters={"type": "object", "properties": {}},
+            execute_fn=plan_fn,
+        )
+
+        # Tier 2 (>= 85% of 1000 = 850) compacts the middle history (max 2
+        # per session) and Tier 3 then gates further bm_read calls.
         cfg_t2 = self._config(context_window=1000)
-        fake_t2 = FakeProvider(
+        model, _ = make_scripted_model(
             [
-                _tool_call_stream("bm_read", {"id": "a"}, "ca", input_tokens=200),
-                _tool_call_stream("bm_read", {"id": "b"}, "cb", input_tokens=900),
+                tool_call_turn("bm_read", {"id": "a"}, "ca", input_tokens=200),
+                tool_call_turn("bm_read", {"id": "b"}, "cb", input_tokens=300),
+                tool_call_turn("bm_read", {"id": "c"}, "cc", input_tokens=760),
                 # Compaction summary call consumed here:
-                _text_stream("Summary of early turn."),
-                # Compaction #2 completes max_compactions=2; next over-limit turn
-                # activates Tier 3 read-tool gate for subsequent reads.
-                _tool_call_stream("bm_read", {"id": "c"}, "cc", input_tokens=900),
-                _text_stream("Summary 2."),
-                _tool_call_stream("bm_read", {"id": "d"}, "cd", input_tokens=950),
-                _tool_call_stream("bm_read", {"id": "e"}, "ce", input_tokens=950),
-                _tool_call_stream(
+                text_turn("Summary of early turns."),
+                # Tier 3 read-tool gate blocks this call:
+                tool_call_turn("bm_read", {"id": "d"}, "cd", input_tokens=900),
+                # Non-read tools remain available under the gate:
+                tool_call_turn(
                     "plan_next_chapter", {"title": "Ch"}, "cp", input_tokens=950
                 ),
-                _text_stream("Finished despite context pressure."),
+                text_turn("Finished despite context pressure."),
             ]
         )
         res_t2 = asyncio.run(
-            _run_tau_agent_async(
+            _run_pydantic_agent_async(
                 "Initial prompt.",
                 cfg_t2,
                 tools=[bm_read, plan_tool],
-                provider_override=fake_t2,
+                model_override=model,
             )
         )
         self.assertEqual(res_t2, "Finished despite context pressure.")
 
-        # Verify COMPACTION_SUMMARY_PREFIX appeared and read gate fired on cd!
-        def _msg_text(msg) -> str:
-            if hasattr(msg, "text") and isinstance(msg.text, str):
-                return msg.text
-            content = getattr(msg, "content", None)
-            if isinstance(content, str):
-                return content
-            if isinstance(content, list):
-                return "\n".join(getattr(part, "text", "") for part in content)
+        def _part_text(part: Any) -> str:
+            if isinstance(part, (ToolReturnPart, UserPromptPart)):
+                return tool_return_text(part.content)
             return ""
 
-        all_texts = [_msg_text(m) for call in fake_t2.calls for m in call[2]]
+        all_texts = [
+            _part_text(part)
+            for call in model.calls
+            for msg in call
+            for part in getattr(msg, "parts", [])
+            if isinstance(part, (ToolReturnPart, UserPromptPart))
+        ]
         self.assertTrue(any(t.startswith(COMPACTION_SUMMARY_PREFIX) for t in all_texts))
         self.assertTrue(any("CONTEXT_LIMIT_APPROACHING" in t for t in all_texts))
 
@@ -752,8 +793,11 @@ class TestCallLlmApi(unittest.TestCase):
         }
 
     def test_success_and_cache_write(self):
-        fake = FakeProvider([_text_stream("Chapter text.")])
-        with patch("src.llm.api.build_model_provider", return_value=(fake, "qwen4:Q8")):
+        model, _ = make_scripted_model([text_turn("Chapter text.")])
+        bundle = make_fake_bundle(model)
+        with patch(
+            "src.llm.api.build_model_provider", return_value=(bundle, "qwen4:Q8")
+        ):
             result = call_llm_api("Write.", self._config(), cache_prefix="ch1")
         self.assertEqual(result, "Chapter text.")
         cached_files = list((self.root / "cache").glob("ch1_*.json"))
@@ -762,57 +806,66 @@ class TestCallLlmApi(unittest.TestCase):
         self.assertEqual(cached["response"], "Chapter text.")
 
     def test_cache_hit_skips_provider(self):
-        fake = FakeProvider([_text_stream("Chapter text."), _text_stream("Unused.")])
+        model, _ = make_scripted_model(
+            [text_turn("Chapter text."), text_turn("Unused.")]
+        )
+        bundle = make_fake_bundle(model)
         config = self._config()
-        with patch("src.llm.api.build_model_provider", return_value=(fake, "qwen4:Q8")):
+        with patch(
+            "src.llm.api.build_model_provider", return_value=(bundle, "qwen4:Q8")
+        ):
             first = call_llm_api("Write.", config, cache_prefix="ch1")
             second = call_llm_api("Write.", config, cache_prefix="ch1")
         self.assertEqual(first, "Chapter text.")
         self.assertEqual(second, "Chapter text.")
-        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(len(model.calls), 1)
 
     def test_use_cache_false_always_calls_provider(self):
-        fake = FakeProvider([_text_stream("One."), _text_stream("Two.")])
+        model, _ = make_scripted_model([text_turn("One."), text_turn("Two.")])
+        bundle = make_fake_bundle(model)
         config = self._config()
-        with patch("src.llm.api.build_model_provider", return_value=(fake, "qwen4:Q8")):
+        with patch(
+            "src.llm.api.build_model_provider", return_value=(bundle, "qwen4:Q8")
+        ):
             first = call_llm_api("Write.", config, use_cache=False)
             second = call_llm_api("Write.", config, use_cache=False)
         self.assertEqual(first, "One.")
         self.assertEqual(second, "Two.")
-        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(len(model.calls), 2)
 
     def test_tools_bypass_cache(self):
-        from tau_agent import AgentTool, AgentToolResult
+        async def ok_tool(arguments):
+            return "ok"
 
-        async def ok_tool(tool_call_id, arguments, signal=None, on_update=None):
-            return AgentToolResult(content=[TextContent(text="ok")])
-
-        tool = AgentTool(
+        tool = make_flat_tool(
             name="noop",
-            label="Noop",
             description="No-op tool.",
             parameters={"type": "object", "properties": {}},
             execute_fn=ok_tool,
         )
-        fake = FakeProvider(
-            [_tool_call_stream("noop", {}), _text_stream("Answer.")] * 2
+        model, _ = make_scripted_model(
+            [tool_call_turn("noop", {}), text_turn("Answer.")] * 2
         )
+        bundle = make_fake_bundle(model)
         config = self._config()
-        with patch("src.llm.api.build_model_provider", return_value=(fake, "qwen4:Q8")):
+        with patch(
+            "src.llm.api.build_model_provider", return_value=(bundle, "qwen4:Q8")
+        ):
             first = call_llm_api("Write.", config, tools=[tool], cache_prefix="ch1")
             second = call_llm_api("Write.", config, tools=[tool], cache_prefix="ch1")
         self.assertEqual(first, "Answer.")
         self.assertEqual(second, "Answer.")
-        self.assertEqual(len(fake.calls), 4)
+        self.assertEqual(len(model.calls), 4)
         self.assertFalse(any((self.root / "cache").glob("*.json")))
 
     def test_retry_then_success(self):
-        fake = FakeProvider([_error_stream(), _text_stream("Recovered text.")])
+        model, _ = make_scripted_model([error_turn(), text_turn("Recovered text.")])
+        bundle = make_fake_bundle(model)
         config = self._config(default_max_retries=3, default_retry_delay_seconds=7)
         with (
             patch(
                 "src.llm.api.build_model_provider",
-                return_value=(fake, "qwen4:Q8"),
+                return_value=(bundle, "qwen4:Q8"),
             ),
             patch("src.llm.api.time.sleep") as mock_sleep,
         ):
@@ -821,12 +874,13 @@ class TestCallLlmApi(unittest.TestCase):
         mock_sleep.assert_called_once_with(7)
 
     def test_exhausted_retries_returns_none(self):
-        fake = FakeProvider([_error_stream(), _error_stream(), _error_stream()])
+        model, _ = make_scripted_model([error_turn(), error_turn(), error_turn()])
+        bundle = make_fake_bundle(model)
         config = self._config(default_max_retries=3)
         with (
             patch(
                 "src.llm.api.build_model_provider",
-                return_value=(fake, "qwen4:Q8"),
+                return_value=(bundle, "qwen4:Q8"),
             ),
             patch("src.llm.api.time.sleep"),
         ):
@@ -834,12 +888,13 @@ class TestCallLlmApi(unittest.TestCase):
         self.assertIsNone(result)
 
     def test_terminate_on_api_failure_exits(self):
-        fake = FakeProvider([_error_stream()])
+        model, _ = make_scripted_model([error_turn()])
+        bundle = make_fake_bundle(model)
         config = self._config(default_max_retries=1, terminate_on_api_failure=True)
         with (
             patch(
                 "src.llm.api.build_model_provider",
-                return_value=(fake, "qwen4:Q8"),
+                return_value=(bundle, "qwen4:Q8"),
             ),
             patch("src.llm.api.time.sleep"),
             contextlib.redirect_stderr(io.StringIO()),
@@ -848,35 +903,34 @@ class TestCallLlmApi(unittest.TestCase):
                 call_llm_api("Write.", config)
 
     def test_max_turns_zero_maps_to_unlimited_none(self):
-        from tau_agent import AgentTool, AgentToolResult
+        async def ok_tool(arguments):
+            return "ok"
 
-        async def ok_tool(tool_call_id, arguments, signal=None, on_update=None):
-            return AgentToolResult(content=[TextContent(text="ok")])
-
-        tool = AgentTool(
+        tool = make_flat_tool(
             name="noop",
-            label="Noop",
             description="No-op tool.",
             parameters={"type": "object", "properties": {}},
             execute_fn=ok_tool,
         )
-        fake = FakeProvider([_tool_call_stream("noop", {}), _text_stream("Done.")])
+        model, _ = make_scripted_model([tool_call_turn("noop", {}), text_turn("Done.")])
+        bundle = make_fake_bundle(model)
         captured: dict = {}
+        real_usage_limits = UsageLimits
 
-        def spy_harness(harness_config, **kwargs):
-            captured["max_turns"] = harness_config.max_turns
-            return AgentHarness(harness_config, **kwargs)
+        def spy_usage_limits(**kwargs):
+            captured.update(kwargs)
+            return real_usage_limits(**kwargs)
 
         with (
             patch(
                 "src.llm.api.build_model_provider",
-                return_value=(fake, "qwen4:Q8"),
+                return_value=(bundle, "qwen4:Q8"),
             ),
-            patch("src.llm.api.AgentHarness", side_effect=spy_harness),
+            patch("src.llm.api.UsageLimits", side_effect=spy_usage_limits),
         ):
             res = call_llm_api("Write.", self._config(max_turns=0), tools=[tool])
         self.assertEqual(res, "Done.")
-        self.assertIsNone(captured["max_turns"])
+        self.assertIsNone(captured["request_limit"])
 
 
 if __name__ == "__main__":

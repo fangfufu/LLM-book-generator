@@ -21,6 +21,8 @@ classifiers = [
   "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
+  "genai-prices>=0.3.0",
+  "httpx2>=2.7",
   "lxml==6.1.3",
   "markdown==3.11",
   "matplotlib==3.11.2",
@@ -30,8 +32,8 @@ dependencies = [
   "pyside6==6.12.0",
   "python-docx==1.2.0",
   "pyyaml==6.0.3",
+  "pydantic-ai-slim[anthropic,google,openai]>=2.0.0",
   "randomwords==0.4.0",
-  "tau-ai>=0.4.13",
 ]
 
 [project.optional-dependencies]
@@ -105,3 +107,8 @@ paths = [
   "src",
 ]
 min_confidence = 80
+# `tool_def` is a required Pydantic AI `wrap_tool_execute` hook parameter
+# that the pipeline guards intentionally do not inspect.
+ignore_names = [
+  "tool_def",
+]

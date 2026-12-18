@@ -229,58 +229,58 @@ class MainWindow(QMainWindow):
         api_w: dict[str, Any] = {}
         self.widgets["api_settings"] = api_w
 
-        tau_group = QGroupBox("Tau Backend Settings")
-        tau_layout = QFormLayout(tau_group)
+        llm_group = QGroupBox("LLM Backend Settings")
+        llm_layout = QFormLayout(llm_group)
         api_w["provider"] = QComboBox()
         api_w["provider"].addItems(get_available_provider_names())
-        tau_layout.addRow("Provider:", api_w["provider"])
+        llm_layout.addRow("Provider:", api_w["provider"])
 
         api_w["model"] = QLineEdit()
-        tau_layout.addRow("Model:", api_w["model"])
+        llm_layout.addRow("Model:", api_w["model"])
 
         api_w["base_url"] = QLineEdit()
-        tau_layout.addRow("Base URL (local providers):", api_w["base_url"])
+        llm_layout.addRow("Base URL (local providers):", api_w["base_url"])
 
         api_w["thinking_level"] = QComboBox()
         api_w["thinking_level"].addItems([c for c in THINKING_LEVEL_CHOICES if c])
-        tau_layout.addRow("Thinking Level:", api_w["thinking_level"])
+        llm_layout.addRow("Thinking Level:", api_w["thinking_level"])
 
         api_w["thinking_format"] = QComboBox()
         api_w["thinking_format"].addItems([c for c in THINKING_FORMAT_CHOICES if c])
-        tau_layout.addRow("Thinking Format:", api_w["thinking_format"])
+        llm_layout.addRow("Thinking Format:", api_w["thinking_format"])
 
         api_w["max_tokens"] = QSpinBox()
         api_w["max_tokens"].setMaximum(10_000_000)
-        tau_layout.addRow("Max Tokens (0 = provider default):", api_w["max_tokens"])
+        llm_layout.addRow("Max Tokens (0 = provider default):", api_w["max_tokens"])
 
         api_w["max_turns"] = QSpinBox()
         api_w["max_turns"].setRange(0, 100)
         api_w["max_turns"].setSpecialValueText("0 (Unlimited)")
-        tau_layout.addRow("Max Turns:", api_w["max_turns"])
+        llm_layout.addRow("Max Turns:", api_w["max_turns"])
 
         api_w["context_window"] = QSpinBox()
         api_w["context_window"].setRange(0, 2_000_000)
         api_w["context_window"].setSpecialValueText("0 (Auto-detect)")
-        tau_layout.addRow("Context Window (tokens):", api_w["context_window"])
+        llm_layout.addRow("Context Window (tokens):", api_w["context_window"])
 
         api_w["memory_semantic_search"] = QCheckBox(
             "Enable Basic Memory semantic search (hybrid FTS + embeddings)"
         )
-        tau_layout.addRow(api_w["memory_semantic_search"])
+        llm_layout.addRow(api_w["memory_semantic_search"])
 
         api_w["memory_consolidation_interval"] = QSpinBox()
         api_w["memory_consolidation_interval"].setRange(0, 100)
-        tau_layout.addRow(
+        llm_layout.addRow(
             "Consolidation Interval (chapters, 0 = off):",
             api_w["memory_consolidation_interval"],
         )
 
         api_w["timeout_seconds"] = QSpinBox()
         api_w["timeout_seconds"].setRange(5, 3600)
-        tau_layout.addRow("Timeout (s):", api_w["timeout_seconds"])
-        layout.addWidget(tau_group)
+        llm_layout.addRow("Timeout (s):", api_w["timeout_seconds"])
+        layout.addWidget(llm_group)
 
-        cred_group = QGroupBox("Project Credentials (tau_credentials.json)")
+        cred_group = QGroupBox("Project Credentials")
         cred_layout = QFormLayout(cred_group)
         api_w["credentials_file"] = QLineEdit()
         cred_layout.addRow("Credentials File:", api_w["credentials_file"])

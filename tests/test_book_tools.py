@@ -75,8 +75,7 @@ class TestBookTools(unittest.TestCase):
         self._tmp.cleanup()
 
     def _run(self, tool, args: dict) -> str:
-        res = asyncio.run(tool.execute("call_1", args))
-        return res.content[0].text
+        return asyncio.run(tool.function(**args))
 
     def test_all_tool_schemas_are_flat_primitives(self):
         arch_tools, _ = create_architect_tools(self.store, self.config)
@@ -92,9 +91,9 @@ class TestBookTools(unittest.TestCase):
         )
         for tool in [*arch_tools, *ed_tools, *crit_tools, *pub_tools]:
             self.assertFalse(
-                _has_forbidden_schema_keys(dict(tool.parameters)),
+                _has_forbidden_schema_keys(dict(tool.function_schema.json_schema)),
                 f"Forbidden JSON schema keyword in {tool.name}: "
-                f"{json.dumps(dict(tool.parameters))}",
+                f"{json.dumps(dict(tool.function_schema.json_schema))}",
             )
 
     def test_architect_tools_taxonomy_and_blueprint_overrides(self):
@@ -449,7 +448,7 @@ class TestBookTools(unittest.TestCase):
         self.assertEqual(len(tools), 1)
         tool = tools[0]
         self.assertEqual(tool.name, "submit_marketing_blurb")
-        self.assertFalse(_has_forbidden_schema_keys(tool.parameters))
+        self.assertFalse(_has_forbidden_schema_keys(tool.function_schema.json_schema))
 
         err = self._run(tool, {"overall_review": "Strong arc.", "blurb": "  "})
         self.assertIn("Error:", err)
@@ -476,7 +475,7 @@ class TestBookTools(unittest.TestCase):
         self.assertEqual(len(tools), 1)
         tool = tools[0]
         self.assertEqual(tool.name, "submit_global_review")
-        self.assertFalse(_has_forbidden_schema_keys(tool.parameters))
+        self.assertFalse(_has_forbidden_schema_keys(tool.function_schema.json_schema))
 
         # Unknown chapter rejected
         err = self._run(

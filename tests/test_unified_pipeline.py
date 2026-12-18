@@ -10,9 +10,9 @@ from typing import Any
 from unittest.mock import patch
 
 import docx
-from tau_agent import AssistantMessage, TextContent, ToolCall, Usage, UsageCost
-from tau_ai import AssistantDoneEvent, AssistantStartEvent, FakeProvider, TextDeltaEvent
+from pydantic_ai.messages import TextPart, ToolReturnPart, UserPromptPart
 
+from src.llm.compaction import tool_return_text
 from src.memory.backend import FakeMemoryBackend
 from src.memory.book_memory import BookMemoryStore, compute_book_slug, split_frontmatter
 from src.models import (
@@ -21,65 +21,7 @@ from src.models import (
     SectionPlan,
 )
 from src.orchestrator import assemble_from_vault, run_generation_process
-
-
-def _partial() -> AssistantMessage:
-    return AssistantMessage(content=[])
-
-
-def _text_stream(
-    text: str,
-    *,
-    input_tokens: int = 20,
-    output_tokens: int = 12,
-    cost: float = 0.0005,
-) -> list[Any]:
-    return [
-        AssistantStartEvent(partial=_partial()),
-        TextDeltaEvent(content_index=0, delta=text, partial=_partial()),
-        AssistantDoneEvent(
-            reason="stop",
-            message=AssistantMessage(
-                content=[TextContent(text=text)],
-                stop_reason="stop",
-                usage=Usage(
-                    input=input_tokens,
-                    output=output_tokens,
-                    reasoning=2,
-                    total_tokens=input_tokens + output_tokens + 2,
-                    cost=UsageCost(total=cost),
-                ),
-            ),
-        ),
-    ]
-
-
-def _tool_call_stream(
-    tool_name: str,
-    arguments: dict[str, Any],
-    call_id: str = "call_1",
-    *,
-    input_tokens: int = 15,
-    output_tokens: int = 8,
-    cost: float = 0.0003,
-) -> list[Any]:
-    return [
-        AssistantStartEvent(partial=_partial()),
-        AssistantDoneEvent(
-            reason="toolUse",
-            message=AssistantMessage(
-                content=[ToolCall(id=call_id, name=tool_name, arguments=arguments)],
-                stop_reason="toolUse",
-                usage=Usage(
-                    input=input_tokens,
-                    output=output_tokens,
-                    reasoning=1,
-                    total_tokens=input_tokens + output_tokens + 1,
-                    cost=UsageCost(total=cost),
-                ),
-            ),
-        ),
-    ]
+from tests.llm_test_helpers import make_scripted_bundle, text_turn, tool_call_turn
 
 
 def _read_docx_all_text(docx_path: pathlib.Path) -> str:
@@ -223,7 +165,7 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
 
             streams = [
                 # Phase 1 Architect
-                _tool_call_stream(
+                tool_call_turn(
                     "define_taxonomy",
                     {
                         "categories": [
@@ -241,7 +183,7 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "arch_tax",
                 ),
-                _tool_call_stream(
+                tool_call_turn(
                     "bm_write",
                     {
                         "title": "Clara Rook",
@@ -253,7 +195,7 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "arch_seed",
                 ),
-                _tool_call_stream(
+                tool_call_turn(
                     "save_book_blueprint",
                     {
                         "book_title": "Signals Over Whitehall",
@@ -266,9 +208,9 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "arch_bp",
                 ),
-                _text_stream("Architect ready."),
+                text_turn("Architect ready."),
                 # Chapter 1 Editorial -> Writer -> Critic (approve) -> Summary -> Continuity
-                _tool_call_stream(
+                tool_call_turn(
                     "plan_next_chapter",
                     {
                         "title": "Dawn Crossing",
@@ -278,9 +220,9 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "ed1",
                 ),
-                _text_stream("Ch 1 planned."),
-                _text_stream(prose_ch1),
-                _tool_call_stream(
+                text_turn("Ch 1 planned."),
+                text_turn(prose_ch1),
+                tool_call_turn(
                     "submit_critique",
                     {
                         "verdict": "approve",
@@ -289,11 +231,11 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "crit1",
                 ),
-                _text_stream("Ch 1 approved."),
-                _text_stream("Clara Rook receives orders at Westminster Bridge."),
-                _text_stream("Memory updated for Ch 1."),
+                text_turn("Ch 1 approved."),
+                text_turn("Clara Rook receives orders at Westminster Bridge."),
+                text_turn("Memory updated for Ch 1."),
                 # Chapter 2 Editorial -> Writer -> Critic R1 (revise) -> Reviser -> Critic R2 -> Summary -> Continuity
-                _tool_call_stream(
+                tool_call_turn(
                     "plan_next_chapter",
                     {
                         "title": "The Basement Cypher",
@@ -303,9 +245,9 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "ed2",
                 ),
-                _text_stream("Ch 2 planned."),
-                _text_stream(prose_ch2_v1),
-                _tool_call_stream(
+                text_turn("Ch 2 planned."),
+                text_turn(prose_ch2_v1),
+                tool_call_turn(
                     "submit_critique",
                     {
                         "verdict": "revise",
@@ -321,9 +263,9 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "crit2_r1",
                 ),
-                _text_stream("Needs cypher verification."),
-                _text_stream(prose_ch2_v2),
-                _tool_call_stream(
+                text_turn("Needs cypher verification."),
+                text_turn(prose_ch2_v2),
+                tool_call_turn(
                     "submit_critique",
                     {
                         "verdict": "approve",
@@ -332,19 +274,19 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "crit2_r2",
                 ),
-                _text_stream("Ch 2 approved."),
-                _text_stream("Graves checks the ledger and unmasks the mole."),
-                _text_stream("Memory updated for Ch 2."),
+                text_turn("Ch 2 approved."),
+                text_turn("Graves checks the ledger and unmasks the mole."),
+                text_turn("Memory updated for Ch 2."),
                 # Editorial Finish
-                _tool_call_stream(
+                tool_call_turn(
                     "finish_book",
                     {"closing_rationale": "Espionage arc concluded."},
                     "ed_fin",
                 ),
-                _text_stream("Manuscript finished."),
+                text_turn("Manuscript finished."),
                 # Phase 3: overall summary -> structure/pub plan -> front/back/blurb
-                _text_stream("A gripping London counterintelligence thriller."),
-                _tool_call_stream(
+                text_turn("A gripping London counterintelligence thriller."),
+                tool_call_turn(
                     "set_book_structure",
                     {
                         "use_parts": True,
@@ -366,7 +308,7 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "pub_struct",
                 ),
-                _tool_call_stream(
+                tool_call_turn(
                     "set_publishing_plan",
                     {
                         "book_subtitle": "A Whitehall Dossier",
@@ -383,10 +325,10 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "pub_plan",
                 ),
-                _text_stream("Layout finalised."),
-                _text_stream("For those who read between the lines."),
-                _text_stream("Eleanor Ash is a British thriller author."),
-                _tool_call_stream(
+                text_turn("Layout finalised."),
+                text_turn("For those who read between the lines."),
+                text_turn("Eleanor Ash is a British thriller author."),
+                tool_call_turn(
                     "submit_marketing_blurb",
                     {
                         "overall_review": (
@@ -398,14 +340,14 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "rev_blurb",
                 ),
-                _text_stream("Marketing blurb submitted."),
+                text_turn("Marketing blurb submitted."),
             ]
-            provider = FakeProvider(streams)
+            provider, provider_BUNDLE = make_scripted_bundle(streams)
             with (
                 patch("src.orchestrator.verify_provider_connection"),
                 patch(
                     "src.llm.api.build_model_provider",
-                    return_value=(provider, "qwen4:Q8"),
+                    return_value=(provider_BUNDLE, "qwen4:Q8"),
                 ),
             ):
                 result = run_generation_process(config_override=cfg, memory_store=store)
@@ -448,12 +390,12 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
             self.assertIn("telemetry", fm)
 
             # Completed-book re-run & --assemble-only must make ZERO LLM calls.
-            empty_provider = FakeProvider([])
+            empty_provider, empty_provider_BUNDLE = make_scripted_bundle([])
             with (
                 patch("src.orchestrator.verify_provider_connection"),
                 patch(
                     "src.llm.api.build_model_provider",
-                    return_value=(empty_provider, "qwen4:Q8"),
+                    return_value=(empty_provider_BUNDLE, "qwen4:Q8"),
                 ),
             ):
                 rerun = run_generation_process(config_override=cfg, memory_store=store)
@@ -505,7 +447,7 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
 
             streams = [
                 # Architect: hybrid factions + algorithms
-                _tool_call_stream(
+                tool_call_turn(
                     "define_taxonomy",
                     {
                         "categories": [
@@ -523,7 +465,7 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "t1",
                 ),
-                _tool_call_stream(
+                tool_call_turn(
                     "save_book_blueprint",
                     {
                         "book_title": "Aether Dynamics: A Citadel Treatise",
@@ -534,9 +476,9 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "bp1",
                 ),
-                _text_stream("Architect ready."),
+                text_turn("Architect ready."),
                 # Ch 1 sectioned (3 sections)
-                _tool_call_stream(
+                tool_call_turn(
                     "plan_next_chapter",
                     {
                         "title": "Runic Conservation",
@@ -553,12 +495,12 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "ed1",
                 ),
-                _text_stream("Planned Ch 1."),
-                _text_stream(sec1),
-                _text_stream(sec2_bad),
-                _text_stream(sec3),
+                text_turn("Planned Ch 1."),
+                text_turn(sec1),
+                text_turn(sec2_bad),
+                text_turn(sec3),
                 # Critic flags ONLY Section 2 ("Runic Protocol")
-                _tool_call_stream(
+                tool_call_turn(
                     "submit_critique",
                     {
                         "verdict": "revise",
@@ -575,10 +517,10 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "crit_r1",
                 ),
-                _text_stream("Flagged Runic Protocol."),
+                text_turn("Flagged Runic Protocol."),
                 # IMPORTANT: ONLY ONE reviser call (for Section 2)! Sec 1 & 3 stay untouched.
-                _text_stream(sec2_fixed),
-                _tool_call_stream(
+                text_turn(sec2_fixed),
+                tool_call_turn(
                     "submit_critique",
                     {
                         "verdict": "approve",
@@ -587,18 +529,18 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "crit_r2",
                 ),
-                _text_stream("Approved."),
-                _text_stream("Derived conservation, runic flux, and complexity."),
-                _text_stream("Continuity synced."),
-                _tool_call_stream(
+                text_turn("Approved."),
+                text_turn("Derived conservation, runic flux, and complexity."),
+                text_turn("Continuity synced."),
+                tool_call_turn(
                     "finish_book",
                     {"closing_rationale": "Core treatise complete."},
                     "fin1",
                 ),
-                _text_stream("Finished manuscript."),
+                text_turn("Finished manuscript."),
                 # Phase 3
-                _text_stream("A treatise on Citadel Aether Dynamics."),
-                _tool_call_stream(
+                text_turn("A treatise on Citadel Aether Dynamics."),
+                tool_call_turn(
                     "set_book_structure",
                     {
                         "use_parts": True,
@@ -612,7 +554,7 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "st1",
                 ),
-                _tool_call_stream(
+                tool_call_turn(
                     "set_publishing_plan",
                     {
                         "book_subtitle": "A Citadel Treatise",
@@ -626,15 +568,15 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "pp1",
                 ),
-                _text_stream("Structure set."),
+                text_turn("Structure set."),
                 # Appendix subsection ("Citadel Symbols"), Glossary, Bibliography, About Author, Blurb
-                _text_stream("**Symbol**: $\\Phi$ denotes runic flux."),
-                _text_stream("**Aether**: The conserved Citadel substrate."),
-                _text_stream(
+                text_turn("**Symbol**: $\\Phi$ denotes runic flux."),
+                text_turn("**Aether**: The conserved Citadel substrate."),
+                text_turn(
                     "- *Archivist Vane (Year 412)*. *Runic Lattices*. Citadel Press."
                 ),
-                _text_stream("Eleanor Ash studies imaginary formal systems."),
-                _tool_call_stream(
+                text_turn("Eleanor Ash studies imaginary formal systems."),
+                tool_call_turn(
                     "submit_marketing_blurb",
                     {
                         "overall_review": "Rigorous imaginary-cosmos treatise.",
@@ -642,14 +584,14 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "rev_blurb",
                 ),
-                _text_stream("Marketing blurb submitted."),
+                text_turn("Marketing blurb submitted."),
             ]
-            provider = FakeProvider(streams)
+            provider, provider_BUNDLE = make_scripted_bundle(streams)
             with (
                 patch("src.orchestrator.verify_provider_connection"),
                 patch(
                     "src.llm.api.build_model_provider",
-                    return_value=(provider, "qwen4:Q8"),
+                    return_value=(provider_BUNDLE, "qwen4:Q8"),
                 ),
             ):
                 result = run_generation_process(config_override=cfg, memory_store=store)
@@ -737,8 +679,8 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
             # then critiquing Ch. 2, summarising, updating continuity, then planning Ch. 3 continuous!
             streams = [
                 # ONLY Ch. 2 Sec 2 ("Beta") written!
-                _text_stream("Freshly written Beta prose."),
-                _tool_call_stream(
+                text_turn("Freshly written Beta prose."),
+                tool_call_turn(
                     "submit_critique",
                     {
                         "verdict": "approve",
@@ -747,11 +689,11 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "c2",
                 ),
-                _text_stream("Approved Ch 2."),
-                _text_stream("Ch 2 summary."),
-                _text_stream("Ch 2 continuity."),
+                text_turn("Approved Ch 2."),
+                text_turn("Ch 2 summary."),
+                text_turn("Ch 2 continuity."),
                 # Ch 3 Editorial (continuous) -> Write -> Critic -> Summary -> Continuity -> Finish
-                _tool_call_stream(
+                tool_call_turn(
                     "plan_next_chapter",
                     {
                         "title": "Synthesis",
@@ -760,24 +702,24 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "ed3",
                 ),
-                _text_stream("Planned Ch 3."),
-                _text_stream("Chapter three continuous finale."),
-                _tool_call_stream(
+                text_turn("Planned Ch 3."),
+                text_turn("Chapter three continuous finale."),
+                tool_call_turn(
                     "submit_critique",
                     {"verdict": "approve", "overall_assessment": "Fine.", "issues": []},
                     "c3",
                 ),
-                _text_stream("Approved Ch 3."),
-                _text_stream("Ch 3 summary."),
-                _text_stream("Ch 3 continuity."),
-                _tool_call_stream(
+                text_turn("Approved Ch 3."),
+                text_turn("Ch 3 summary."),
+                text_turn("Ch 3 continuity."),
+                tool_call_turn(
                     "finish_book", {"closing_rationale": "All 3 done."}, "fin"
                 ),
-                _text_stream("Done."),
+                text_turn("Done."),
                 # Phase 3
-                _text_stream("Overall mixed book summary."),
-                _tool_call_stream("set_book_structure", {"use_parts": False}, "st"),
-                _tool_call_stream(
+                text_turn("Overall mixed book summary."),
+                tool_call_turn("set_book_structure", {"use_parts": False}, "st"),
+                tool_call_turn(
                     "set_publishing_plan",
                     {
                         "copyright_mode": "non_fiction",
@@ -786,21 +728,21 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "pp",
                 ),
-                _text_stream("Pub set."),
-                _text_stream("Author bio."),
-                _tool_call_stream(
+                text_turn("Pub set."),
+                text_turn("Author bio."),
+                tool_call_turn(
                     "submit_marketing_blurb",
                     {"overall_review": "Solid hybrid structure.", "blurb": "Blurb."},
                     "rev_blurb",
                 ),
-                _text_stream("Done."),
+                text_turn("Done."),
             ]
-            provider = FakeProvider(streams)
+            provider, provider_BUNDLE = make_scripted_bundle(streams)
             with (
                 patch("src.orchestrator.verify_provider_connection"),
                 patch(
                     "src.llm.api.build_model_provider",
-                    return_value=(provider, "qwen4:Q8"),
+                    return_value=(provider_BUNDLE, "qwen4:Q8"),
                 ),
             ):
                 res = run_generation_process(config_override=cfg, memory_store=store)
@@ -857,21 +799,19 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
 
             streams2 = [
                 # Starts straight at Critic!
-                _tool_call_stream(
+                tool_call_turn(
                     "submit_critique",
                     {"verdict": "approve", "overall_assessment": "Good.", "issues": []},
                     "crit_d",
                 ),
-                _text_stream("Critiqued."),
-                _text_stream("Drafted Ch summary."),
-                _text_stream("Continuity ok."),
-                _tool_call_stream(
-                    "finish_book", {"closing_rationale": "Done."}, "fin_d"
-                ),
-                _text_stream("Done."),
-                _text_stream("Overall."),
-                _tool_call_stream("set_book_structure", {"use_parts": False}, "st_d"),
-                _tool_call_stream(
+                text_turn("Critiqued."),
+                text_turn("Drafted Ch summary."),
+                text_turn("Continuity ok."),
+                tool_call_turn("finish_book", {"closing_rationale": "Done."}, "fin_d"),
+                text_turn("Done."),
+                text_turn("Overall."),
+                tool_call_turn("set_book_structure", {"use_parts": False}, "st_d"),
+                tool_call_turn(
                     "set_publishing_plan",
                     {
                         "include_table_of_contents": False,
@@ -879,20 +819,21 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "pp_d",
                 ),
-                _text_stream("Pub."),
-                _text_stream("Bio."),
-                _tool_call_stream(
+                text_turn("Pub."),
+                text_turn("Bio."),
+                tool_call_turn(
                     "submit_marketing_blurb",
                     {"overall_review": "Solid hybrid structure.", "blurb": "Blurb."},
                     "rev_blurb",
                 ),
-                _text_stream("Done."),
+                text_turn("Done."),
             ]
-            p2 = FakeProvider(streams2)
+            p2, p2_BUNDLE = make_scripted_bundle(streams2)
             with (
                 patch("src.orchestrator.verify_provider_connection"),
                 patch(
-                    "src.llm.api.build_model_provider", return_value=(p2, "qwen4:Q8")
+                    "src.llm.api.build_model_provider",
+                    return_value=(p2_BUNDLE, "qwen4:Q8"),
                 ),
             ):
                 r2 = run_generation_process(config_override=cfg2, memory_store=store2)
@@ -990,10 +931,10 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
             )
             streams = [
                 # Architect sets universe_relation="prequel", spoiler_books=[b1_slug]
-                _tool_call_stream(
+                tool_call_turn(
                     "bm_read", {"identifier": "characters/Director Hale.md"}, "a_r"
                 ),
-                _tool_call_stream(
+                tool_call_turn(
                     "define_taxonomy",
                     {
                         "categories": [
@@ -1011,7 +952,7 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "a_tax",
                 ),
-                _tool_call_stream(
+                tool_call_turn(
                     "save_book_blueprint",
                     {
                         "book_title": "Before Sector Nine",
@@ -1025,9 +966,9 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "a_bp",
                 ),
-                _text_stream("Prequel blueprint committed."),
+                text_turn("Prequel blueprint committed."),
                 # Editorial plans Ch 1
-                _tool_call_stream(
+                tool_call_turn(
                     "plan_next_chapter",
                     {
                         "title": "Foundation Specs",
@@ -1036,19 +977,17 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "ed1",
                 ),
-                _text_stream("Planned Ch 1."),
+                text_turn("Planned Ch 1."),
                 # Writer tries reading future-only note AND shared Director Hale note!
-                _tool_call_stream(
+                tool_call_turn(
                     "bm_read", {"identifier": "concepts/Omega Beacon.md"}, "w_fut"
                 ),
-                _tool_call_stream(
+                tool_call_turn(
                     "bm_read", {"identifier": "characters/Director Hale.md"}, "w_hale"
                 ),
-                _text_stream(
-                    "Young Engineer Hale drafted the 2075 vault specs cleanly."
-                ),
+                text_turn("Young Engineer Hale drafted the 2075 vault specs cleanly."),
                 # Critic approves
-                _tool_call_stream(
+                tool_call_turn(
                     "submit_critique",
                     {
                         "verdict": "approve",
@@ -1057,17 +996,17 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "crit1",
                 ),
-                _text_stream("Approved."),
-                _text_stream("Hale drafted the 2075 vault specs."),
+                text_turn("Approved."),
+                text_turn("Hale drafted the 2075 vault specs."),
                 # Continuity updates Hale preserving 2090 fate
-                _text_stream("Continuity updated."),
-                _tool_call_stream(
+                text_turn("Continuity updated."),
+                tool_call_turn(
                     "finish_book", {"closing_rationale": "Complete."}, "fin"
                 ),
-                _text_stream("Done."),
-                _text_stream("Prequel summary."),
-                _tool_call_stream("set_book_structure", {"use_parts": False}, "st"),
-                _tool_call_stream(
+                text_turn("Done."),
+                text_turn("Prequel summary."),
+                tool_call_turn("set_book_structure", {"use_parts": False}, "st"),
+                tool_call_turn(
                     "set_publishing_plan",
                     {
                         "include_table_of_contents": False,
@@ -1075,19 +1014,22 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "pp",
                 ),
-                _text_stream("Pub set."),
-                _text_stream("Bio."),
-                _tool_call_stream(
+                text_turn("Pub set."),
+                text_turn("Bio."),
+                tool_call_turn(
                     "submit_marketing_blurb",
                     {"overall_review": "Solid hybrid structure.", "blurb": "Blurb."},
                     "rev_blurb",
                 ),
-                _text_stream("Done."),
+                text_turn("Done."),
             ]
-            p = FakeProvider(streams)
+            p, p_BUNDLE = make_scripted_bundle(streams)
             with (
                 patch("src.orchestrator.verify_provider_connection"),
-                patch("src.llm.api.build_model_provider", return_value=(p, "qwen4:Q8")),
+                patch(
+                    "src.llm.api.build_model_provider",
+                    return_value=(p_BUNDLE, "qwen4:Q8"),
+                ),
             ):
                 res = run_generation_process(
                     config_override=b2_cfg, memory_store=b2_store
@@ -1096,25 +1038,26 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
             self.assertEqual(res["status"], "complete")
             # Inspect ONLY Writer & Critic calls (beyond Architect's initial calls).
             writer_critic_outputs: list[str] = []
-            for call in p.calls:
-                sys_txt = str(call[1] or "")
-                if (
-                    "Write Chapter"
-                    not in "\n".join(
-                        getattr(m, "content", "")
-                        if isinstance(getattr(m, "content", None), str)
-                        else ""
-                        for m in call[2]
-                    )
-                    and "Critiquing" not in sys_txt
-                ):
+            for call_idx, call in enumerate(p.calls):
+                sys_txt = str(
+                    p.instructions_seen[call_idx]
+                    if call_idx < len(p.instructions_seen)
+                    else ""
+                )
+                user_txt = "\n".join(
+                    str(part.content)
+                    for msg in call
+                    for part in getattr(msg, "parts", [])
+                    if isinstance(part, UserPromptPart)
+                )
+                if "Write Chapter" not in user_txt and "Critiquing" not in sys_txt:
                     continue
-                for msg in call[2]:
-                    content = getattr(msg, "content", None)
-                    if isinstance(content, list):
-                        for part in content:
-                            if hasattr(part, "text"):
-                                writer_critic_outputs.append(part.text)
+                for msg in call:
+                    for part in getattr(msg, "parts", []):
+                        if isinstance(part, TextPart):
+                            writer_critic_outputs.append(str(part.content))
+                        elif isinstance(part, ToolReturnPart):
+                            writer_critic_outputs.append(tool_return_text(part.content))
             joined = "\n".join(writer_critic_outputs)
             self.assertIn("Temporal Firewall", joined)
             self.assertIn("commissioned Sector 9 in 2075", joined)
@@ -1164,7 +1107,7 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
 
             streams = [
                 # Phase 1 Architect
-                _tool_call_stream(
+                tool_call_turn(
                     "define_taxonomy",
                     {
                         "categories": [
@@ -1182,7 +1125,7 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "tax",
                 ),
-                _tool_call_stream(
+                tool_call_turn(
                     "save_book_blueprint",
                     {
                         "book_title": "Guardrails",
@@ -1193,10 +1136,10 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "bp",
                 ),
-                _text_stream("BP saved."),
+                text_turn("BP saved."),
                 # Editorial NUDGE test: emits text without calling plan_next_chapter first!
-                _text_stream("I should plan Chapter 1 now."),
-                _tool_call_stream(
+                text_turn("I should plan Chapter 1 now."),
+                tool_call_turn(
                     "plan_next_chapter",
                     {
                         "title": "LaTeX and Loop Guards",
@@ -1205,15 +1148,15 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "ed1",
                 ),
-                _text_stream("Planned Ch 1."),
+                text_turn("Planned Ch 1."),
                 # Writer hits DUPLICATE CALL LOOP GUARD (3x identical bm_search) under max_turns=0
-                _tool_call_stream("bm_search", {"query": "loop"}, "l1"),
-                _tool_call_stream("bm_search", {"query": "loop"}, "l2"),
-                _tool_call_stream("bm_search", {"query": "loop"}, "l3"),
+                tool_call_turn("bm_search", {"query": "loop"}, "l1"),
+                tool_call_turn("bm_search", {"query": "loop"}, "l2"),
+                tool_call_turn("bm_search", {"query": "loop"}, "l3"),
                 # Writer finishes with broken LaTeX
-                _text_stream(broken_latex_prose),
+                text_turn(broken_latex_prose),
                 # Critic R1 tries to approve EVEN WITH broken LaTeX -> tool forces verdict='revise'!
-                _tool_call_stream(
+                tool_call_turn(
                     "submit_critique",
                     {
                         "verdict": "approve",
@@ -1222,12 +1165,12 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "cr1",
                 ),
-                _text_stream("Critic R1 done."),
+                text_turn("Critic R1 done."),
                 # Reviser R1 fixes broken LaTeX to valid $x = \frac{1}{2}$,
                 # EXCEPT first verify Prose Sanity Guard by ALSO exercising R2 minor auto-approve!
-                _text_stream(long_valid_prose),
+                text_turn(long_valid_prose),
                 # Critic R2 submits minor-only 'revise' -> anti-nitpick AUTO-APPROVES!
-                _tool_call_stream(
+                tool_call_turn(
                     "submit_critique",
                     {
                         "verdict": "revise",
@@ -1242,14 +1185,14 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "cr2",
                 ),
-                _text_stream("Auto-approved R2."),
+                text_turn("Auto-approved R2."),
                 # Summariser -> Continuity -> effective_max_chapters=1 stops WITHOUT Ch 2 Editorial!
-                _text_stream("Summary of Ch 1."),
-                _text_stream("Continuity done."),
+                text_turn("Summary of Ch 1."),
+                text_turn("Continuity done."),
                 # Phase 3
-                _text_stream("Overall summary."),
-                _tool_call_stream("set_book_structure", {"use_parts": False}, "st"),
-                _tool_call_stream(
+                text_turn("Overall summary."),
+                tool_call_turn("set_book_structure", {"use_parts": False}, "st"),
+                tool_call_turn(
                     "set_publishing_plan",
                     {
                         "include_table_of_contents": False,
@@ -1257,19 +1200,22 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "pp",
                 ),
-                _text_stream("Pub set."),
-                _text_stream("Bio."),
-                _tool_call_stream(
+                text_turn("Pub set."),
+                text_turn("Bio."),
+                tool_call_turn(
                     "submit_marketing_blurb",
                     {"overall_review": "Solid hybrid structure.", "blurb": "Blurb."},
                     "rev_blurb",
                 ),
-                _text_stream("Done."),
+                text_turn("Done."),
             ]
-            p = FakeProvider(streams)
+            p, p_BUNDLE = make_scripted_bundle(streams)
             with (
                 patch("src.orchestrator.verify_provider_connection"),
-                patch("src.llm.api.build_model_provider", return_value=(p, "qwen4:Q8")),
+                patch(
+                    "src.llm.api.build_model_provider",
+                    return_value=(p_BUNDLE, "qwen4:Q8"),
+                ),
             ):
                 res = run_generation_process(config_override=cfg, memory_store=store)
 
@@ -1281,11 +1227,11 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
             self.assertEqual(res["telemetry"].critic_counters["auto_approvals"], 1)
             # Check LOOP_DETECTED surfaced to Writer tool response.
             loop_seen = any(
-                "LOOP_DETECTED" in getattr(part, "text", "")
+                "LOOP_DETECTED" in tool_return_text(part.content)
                 for call in p.calls
-                for m in call[2]
-                for part in (getattr(m, "content", None) or [])
-                if not isinstance(getattr(m, "content", None), str)
+                for msg in call
+                for part in getattr(msg, "parts", [])
+                if isinstance(part, ToolReturnPart)
             )
             self.assertTrue(loop_seen)
             # Verify fixed formula survived to Markdown.
@@ -1352,15 +1298,15 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                 overall_assessment="Fix tone.",
                 issues=(CritiqueIssue("major", "tone", description="Tweak tone."),),
             )
-            short_provider = FakeProvider(
+            short_provider, short_provider_BUNDLE = make_scripted_bundle(
                 [
-                    _text_stream("I have revised the chapter."),
-                    _text_stream("Summary of changes: updated tone."),
+                    text_turn("I have revised the chapter."),
+                    text_turn("Summary of changes: updated tone."),
                 ]
             )
             with patch(
                 "src.llm.api.build_model_provider",
-                return_value=(short_provider, "qwen4:Q8"),
+                return_value=(short_provider_BUNDLE, "qwen4:Q8"),
             ):
                 updated = revise_chapter(g_cfg, sg, plan, {1: orig}, crit, [])
             self.assertEqual(updated[1], orig)
@@ -1393,11 +1339,11 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
             )
             telemetry = RunTelemetry()
             # 1) Agent inspects vault via bm_list, gets nudged once, then submits.
-            provider = FakeProvider(
+            provider, provider_BUNDLE = make_scripted_bundle(
                 [
-                    _tool_call_stream("bm_list", {}, "bm1"),
-                    _text_stream("I reviewed the notes."),
-                    _tool_call_stream(
+                    tool_call_turn("bm_list", {}, "bm1"),
+                    text_turn("I reviewed the notes."),
+                    tool_call_turn(
                         "submit_marketing_blurb",
                         {
                             "overall_review": "Rich world-building and clear stakes.",
@@ -1405,12 +1351,12 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                         },
                         "sub_blurb",
                     ),
-                    _text_stream("Done."),
+                    text_turn("Done."),
                 ]
             )
             with patch(
                 "src.llm.api.build_model_provider",
-                return_value=(provider, "qwen4:Q8"),
+                return_value=(provider_BUNDLE, "qwen4:Q8"),
             ):
                 blurb = generate_book_blurb(
                     cfg,
@@ -1444,16 +1390,16 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
         # 3) Plain-text fallback when model never calls submit_marketing_blurb.
         bg2, sg2 = _open_store(self.root / "vault_rev_fb", "Fallback Topic", cfg)
         try:
-            fb_provider = FakeProvider(
+            fb_provider, fb_provider_BUNDLE = make_scripted_bundle(
                 [
-                    _text_stream("Plain-text fallback blurb."),
-                    _text_stream("Plain-text fallback blurb."),
-                    _text_stream("Plain-text fallback blurb."),
+                    text_turn("Plain-text fallback blurb."),
+                    text_turn("Plain-text fallback blurb."),
+                    text_turn("Plain-text fallback blurb."),
                 ]
             )
             with patch(
                 "src.llm.api.build_model_provider",
-                return_value=(fb_provider, "qwen4:Q8"),
+                return_value=(fb_provider_BUNDLE, "qwen4:Q8"),
             ):
                 fb_blurb = generate_book_blurb(
                     cfg,
@@ -1508,7 +1454,7 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
 
             streams = [
                 # Phase 1: Architect
-                _tool_call_stream(
+                tool_call_turn(
                     "define_taxonomy",
                     {
                         "categories": [
@@ -1521,7 +1467,7 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "t1",
                 ),
-                _tool_call_stream(
+                tool_call_turn(
                     "save_book_blueprint",
                     {
                         "book_title": "Echoes of Resonance",
@@ -1532,9 +1478,9 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "bp1",
                 ),
-                _text_stream("Architect ready."),
+                text_turn("Architect ready."),
                 # Phase 2: Editorial -> Writer -> Critic -> Summary -> Memory -> Consolidation
-                _tool_call_stream(
+                tool_call_turn(
                     "plan_next_chapter",
                     {
                         "title": "The Brass Resonator",
@@ -1543,16 +1489,16 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "ed1",
                 ),
-                _text_stream("Planned Ch 1."),
-                _text_stream(ch1_draft),
-                _tool_call_stream(
+                text_turn("Planned Ch 1."),
+                text_turn(ch1_draft),
+                tool_call_turn(
                     "submit_critique",
                     {"verdict": "approve", "overall_assessment": "Clean draft."},
                     "c1",
                 ),
-                _text_stream("Approved."),
-                _text_stream("Vance tunes the brass resonator."),
-                _tool_call_stream(
+                text_turn("Approved."),
+                text_turn("Vance tunes the brass resonator."),
+                tool_call_turn(
                     "bm_write",
                     {
                         "title": "Brass Resonator",
@@ -1561,16 +1507,16 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "mem1",
                 ),
-                _text_stream("Memory updated."),
-                _text_stream("Consolidation clean."),
-                _tool_call_stream(
+                text_turn("Memory updated."),
+                text_turn("Consolidation clean."),
+                tool_call_turn(
                     "finish_book",
                     {"closing_rationale": "Arc complete."},
                     "ed_fin",
                 ),
-                _text_stream("Finished."),
+                text_turn("Finished."),
                 # Phase 3A: Global Reviewer requests targeted edit on Chapter 1
-                _tool_call_stream(
+                tool_call_turn(
                     "submit_global_review",
                     {
                         "verdict": "revise",
@@ -1593,16 +1539,16 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "gr1",
                 ),
-                _text_stream("Global review submitted."),
+                text_turn("Global review submitted."),
                 # Phase 3A Targeted Revision -> Refresh Summary -> Memory -> Consolidation
-                _text_stream(ch1_revised),
-                _text_stream("Vance tunes the resonator with harmonic anchor."),
-                _text_stream("Memory resynced."),
-                _text_stream("Post-review consolidation clean."),
+                text_turn(ch1_revised),
+                text_turn("Vance tunes the resonator with harmonic anchor."),
+                text_turn("Memory resynced."),
+                text_turn("Post-review consolidation clean."),
                 # Phase 3B/3C: Overall Summary -> Structure/Pub -> About Author -> Blurb
-                _text_stream("A physicist discovers resonant echoes in time."),
-                _tool_call_stream("set_book_structure", {"use_parts": False}, "st"),
-                _tool_call_stream(
+                text_turn("A physicist discovers resonant echoes in time."),
+                tool_call_turn("set_book_structure", {"use_parts": False}, "st"),
+                tool_call_turn(
                     "set_publishing_plan",
                     {
                         "copyright_mode": "fiction",
@@ -1611,9 +1557,9 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "pp",
                 ),
-                _text_stream("Pub set."),
-                _text_stream("Eleanor Ash writes speculative fiction."),
-                _tool_call_stream(
+                text_turn("Pub set."),
+                text_turn("Eleanor Ash writes speculative fiction."),
+                tool_call_turn(
                     "submit_marketing_blurb",
                     {
                         "overall_review": "Polished and resonant novella.",
@@ -1621,14 +1567,14 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
                     },
                     "blurb1",
                 ),
-                _text_stream("Blurb submitted."),
+                text_turn("Blurb submitted."),
             ]
-            provider = FakeProvider(streams)
+            provider, provider_BUNDLE = make_scripted_bundle(streams)
             with (
                 patch("src.orchestrator.verify_provider_connection"),
                 patch(
                     "src.llm.api.build_model_provider",
-                    return_value=(provider, "qwen4:Q8"),
+                    return_value=(provider_BUNDLE, "qwen4:Q8"),
                 ),
             ):
                 result = run_generation_process(config_override=cfg, memory_store=store)
@@ -1708,16 +1654,16 @@ class TestUnifiedPipelineEndToEnd(unittest.TestCase):
             )
             completed, _ = store.reconstruct_book_progress()
             # Only Chapter 2 revision + summary + memory update should run
-            provider = FakeProvider(
+            provider, provider_BUNDLE = make_scripted_bundle(
                 [
-                    _text_stream("Chapter two revised text. " * 5),
-                    _text_stream("Updated summary two."),
-                    _text_stream("Memory updated."),
+                    text_turn("Chapter two revised text. " * 5),
+                    text_turn("Updated summary two."),
+                    text_turn("Memory updated."),
                 ]
             )
             with patch(
                 "src.llm.api.build_model_provider",
-                return_value=(provider, "qwen4:Q8"),
+                return_value=(provider_BUNDLE, "qwen4:Q8"),
             ):
                 final_report = run_global_review_and_edits(
                     cfg,

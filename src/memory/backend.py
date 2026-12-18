@@ -414,7 +414,7 @@ class BasicMemoryMcpSession:
     subprocess over ``stdio``.
 
     Hosts a dedicated background ``asyncio`` event loop thread so both
-    synchronous orchestrator helpers and Tau ``AgentTool`` coroutines running
+    synchronous orchestrator helpers and Pydantic AI tool coroutines running
     inside fresh ``asyncio.run()`` loops can share one warm MCP session.
     """
 

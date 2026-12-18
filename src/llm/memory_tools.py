@@ -1,8 +1,8 @@
 """
-MCP-to-Tau ``AgentTool`` adapter for Basic Memory.
+MCP-to-Pydantic-AI tool adapter for Basic Memory.
 
 Dynamically wraps an explicit allow-list of Basic Memory 1.0+ ``bm_*`` MCP
-tools into ``tau_agent.AgentTool`` instances with:
+tools into flat-schema ``pydantic_ai.Tool`` instances with:
 
 - Automatic ``project`` injection (hidden from the LLM JSON schema so the
   agent stays strictly confined to the vault's ``universe`` project).
@@ -26,13 +26,12 @@ import logging
 import pathlib
 import re
 from collections.abc import Awaitable, Callable, Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
-from tau_agent.messages import TextContent
-from tau_agent.tools import AgentTool, AgentToolResult, ToolExecutionMode
-from tau_agent.types import JSONValue
+from pydantic_ai.tools import Tool
 
 from src.llm.provider import get_bm_tool_output_char_cap
+from src.llm.tool_utils import make_flat_tool
 from src.memory.backend import McpToolSpec
 from src.memory.book_memory import (
     TAXONOMY_PATH,
@@ -44,7 +43,9 @@ from src.memory.book_memory import (
 if TYPE_CHECKING:
     from src.memory.book_memory import BookMemoryStore
 
-MemoryToolCore = Callable[[Mapping[str, JSONValue]], Awaitable[AgentToolResult]]
+ToolExecutionMode = Literal["parallel", "sequential"]
+
+MemoryToolCore = Callable[[Mapping[str, Any]], Awaitable[str]]
 
 READ_TOOL_NAMES: tuple[str, ...] = (
     "bm_list",
@@ -63,29 +64,19 @@ HIDDEN_MCP_PARAMS: frozenset[str] = frozenset(
     }
 )
 
-_TOOL_LABELS: dict[str, str] = {
-    "bm_list": "List Memory Folder",
-    "bm_find": "Find Memory Notes",
-    "bm_search": "Search Memory Notes",
-    "bm_read": "Read Memory Note",
-    "bm_context": "Build Memory Graph Context",
-    "bm_write": "Write Memory Note",
-    "bm_edit": "Edit Memory Note",
-}
+
+def _text_result(text: str) -> str:
+    """Returns plain tool result text."""
+    return text
 
 
-def _text_result(text: str) -> AgentToolResult:
-    """Wraps plain text into an ``AgentToolResult``."""
-    return AgentToolResult(content=[TextContent(text=text)])
-
-
-def _error_result(message: str) -> AgentToolResult:
+def _error_result(message: str) -> str:
     """Returns a non-throwing tool error message."""
     logging.warning("Basic Memory tool error: %s", message)
     return _text_result(f"Error: {message}")
 
 
-def _require_str(arguments: Mapping[str, JSONValue], key: str) -> str | None:
+def _require_str(arguments: Mapping[str, Any], key: str) -> str | None:
     value = arguments.get(key)
     if value is None:
         return None
@@ -252,9 +243,9 @@ def normalise_tool_schema(
     raw_schema: Mapping[str, Any],
     *,
     extra_properties: Mapping[str, Any] | None = None,
-) -> dict[str, JSONValue]:
+) -> dict[str, Any]:
     """
-    Normalises a Basic Memory MCP JSON schema for Tau and local OpenAI-
+    Normalises a Basic Memory MCP JSON schema for local OpenAI-
     compatible servers, stripping hidden project-scoping parameters.
     """
     defs = raw_schema.get("$defs")
@@ -288,37 +279,23 @@ def normalise_tool_schema(
 
 def _make_memory_tool(
     name: str,
-    label: str,
     description: str,
-    parameters: dict[str, JSONValue],
+    parameters: dict[str, Any],
     core: MemoryToolCore,
     execution_mode: ToolExecutionMode = "parallel",
-) -> AgentTool:
-    """Builds an ``AgentTool`` with debug logging around ``core``."""
+) -> Tool[Any]:
+    """Builds a flat-schema ``Tool`` with debug logging around ``core``."""
 
-    async def execute(
-        tool_call_id: str,
-        arguments: Mapping[str, JSONValue],
-        signal: Any = None,
-        on_update: Any = None,
-    ) -> AgentToolResult:
-        logging.debug(
-            "Invoking Basic Memory tool '%s' (call_id=%s, cancellation=%s, "
-            "updates=%s).",
-            name,
-            tool_call_id,
-            "enabled" if signal is not None else "disabled",
-            "enabled" if on_update is not None else "disabled",
-        )
+    async def execute(arguments: Mapping[str, Any]) -> str:
+        logging.debug("Invoking Basic Memory tool '%s'.", name)
         return await core(arguments)
 
-    return AgentTool(
+    return make_flat_tool(
         name=name,
-        label=label,
         description=description,
         parameters=parameters,
         execute_fn=execute,
-        execution_mode=execution_mode,
+        sequential=(execution_mode == "sequential"),
     )
 
 
@@ -327,7 +304,7 @@ def _spec_map(store: BookMemoryStore) -> dict[str, McpToolSpec]:
 
 
 def _clean_mcp_arguments(
-    arguments: Mapping[str, JSONValue],
+    arguments: Mapping[str, Any],
     project_name: str,
     *,
     drop_keys: frozenset[str] = frozenset(),
@@ -391,24 +368,24 @@ def create_memory_read_tools(
     *,
     hide_director_notes: bool = False,
     future_book_slugs: tuple[str, ...] | list[str] = (),
-) -> list[AgentTool]:
+) -> list[Tool[Any]]:
     """
-    Builds read-only Basic Memory ``AgentTool``s (``bm_list``, ``bm_find``,
+    Builds read-only Basic Memory tools (``bm_list``, ``bm_find``,
     ``bm_search``, ``bm_read``, ``bm_context``) locked to the vault project.
 
     When ``hide_director_notes`` or ``future_book_slugs`` is set, enforces the
     Temporal Firewall across all five read tools.
     """
     specs = _spec_map(store)
-    tools: list[AgentTool] = []
+    tools: list[Tool[Any]] = []
     project_name = store.backend.project_name
     future_slugs = tuple(str(s).strip() for s in future_book_slugs if str(s).strip())
     firewall_active = hide_director_notes or bool(future_slugs)
     output_cap = get_bm_tool_output_char_cap(store.config)
 
     async def _run_filtered_read(
-        arguments: Mapping[str, JSONValue],
-    ) -> AgentToolResult:
+        arguments: Mapping[str, Any],
+    ) -> str:
         raw_id = str(arguments.get("identifier") or "")
         cleaned_id = _clean_vault_path(raw_id, project_name)
         block_msg = _firewall_block_reason(
@@ -489,8 +466,8 @@ def create_memory_read_tools(
         return _text_result(_truncate_output(text_out, output_cap))
 
     async def _run_filtered_list(
-        arguments: Mapping[str, JSONValue],
-    ) -> AgentToolResult:
+        arguments: Mapping[str, Any],
+    ) -> str:
         raw_path = _clean_vault_path(str(arguments.get("path") or "/"), project_name)
         block_msg = _firewall_block_reason(
             raw_path,
@@ -555,8 +532,8 @@ def create_memory_read_tools(
         return _text_result(_truncate_output("\n".join(lines), output_cap))
 
     async def _run_filtered_find(
-        arguments: Mapping[str, JSONValue],
-    ) -> AgentToolResult:
+        arguments: Mapping[str, Any],
+    ) -> str:
         raw_path = _clean_vault_path(str(arguments.get("path") or "/"), project_name)
         block_msg = _firewall_block_reason(
             raw_path,
@@ -605,8 +582,8 @@ def create_memory_read_tools(
         return _text_result(_truncate_output(text, output_cap))
 
     async def _run_filtered_search(
-        arguments: Mapping[str, JSONValue],
-    ) -> AgentToolResult:
+        arguments: Mapping[str, Any],
+    ) -> str:
         raw_path = _clean_vault_path(str(arguments.get("path") or "/"), project_name)
         block_msg = _firewall_block_reason(
             raw_path,
@@ -660,8 +637,8 @@ def create_memory_read_tools(
         return _text_result(_truncate_output(text, output_cap))
 
     async def _run_filtered_context(
-        arguments: Mapping[str, JSONValue],
-    ) -> AgentToolResult:
+        arguments: Mapping[str, Any],
+    ) -> str:
         raw_id = _clean_vault_path(str(arguments.get("identifier") or ""), project_name)
         block_msg = _firewall_block_reason(
             raw_id,
@@ -792,8 +769,8 @@ def create_memory_read_tools(
 
             def _build_reader(mcp_name: str) -> MemoryToolCore:
                 async def _core(
-                    arguments: Mapping[str, JSONValue],
-                ) -> AgentToolResult:
+                    arguments: Mapping[str, Any],
+                ) -> str:
                     payload = _clean_mcp_arguments(arguments, project_name)
                     try:
                         outcome = await store.backend.call_tool_async(mcp_name, payload)
@@ -810,7 +787,6 @@ def create_memory_read_tools(
         tools.append(
             _make_memory_tool(
                 name=tool_name,
-                label=_TOOL_LABELS.get(tool_name, tool_name),
                 description=spec.description,
                 parameters=normalise_tool_schema(spec.input_schema),
                 core=core,
@@ -825,10 +801,10 @@ def _make_edit_tool(
     store: BookMemoryStore,
     spec: McpToolSpec,
     stats: dict[str, Any],
-) -> AgentTool:
+) -> Tool[Any]:
     async def _edit_core(
-        arguments: Mapping[str, JSONValue],
-    ) -> AgentToolResult:
+        arguments: Mapping[str, Any],
+    ) -> str:
         identifier = _require_str(arguments, "identifier")
         if not identifier:
             return _error_result("Missing required argument 'identifier' for bm_edit.")
@@ -882,7 +858,6 @@ def _make_edit_tool(
 
     return _make_memory_tool(
         name="bm_edit",
-        label=_TOOL_LABELS["bm_edit"],
         description=spec.description,
         parameters=normalise_tool_schema(spec.input_schema),
         core=_edit_core,
@@ -890,10 +865,10 @@ def _make_edit_tool(
     )
 
 
-def _make_merge_tool(store: BookMemoryStore, stats: dict[str, Any]) -> AgentTool:
+def _make_merge_tool(store: BookMemoryStore, stats: dict[str, Any]) -> Tool[Any]:
     async def _merge_core(
-        arguments: Mapping[str, JSONValue],
-    ) -> AgentToolResult:
+        arguments: Mapping[str, Any],
+    ) -> str:
         source_path = _require_str(arguments, "source_path")
         target_path = _require_str(arguments, "target_path")
         reason = _require_str(arguments, "reason") or ""
@@ -912,7 +887,7 @@ def _make_merge_tool(store: BookMemoryStore, stats: dict[str, Any]) -> AgentTool
         stats["paths"].append(target_path)
         return _text_result(summary)
 
-    parameters: dict[str, JSONValue] = {
+    parameters: dict[str, Any] = {
         "type": "object",
         "properties": {
             "source_path": {
@@ -941,7 +916,6 @@ def _make_merge_tool(store: BookMemoryStore, stats: dict[str, Any]) -> AgentTool
     }
     return _make_memory_tool(
         name="merge_memory_notes",
-        label="Merge Duplicate Memory Notes",
         description=(
             "Merge two notes that describe the exact same entity or concept "
             "into one canonical file, preserving all aliases, tags, "
@@ -957,9 +931,9 @@ def _make_merge_tool(store: BookMemoryStore, stats: dict[str, Any]) -> AgentTool
 def create_memory_write_tools(
     store: BookMemoryStore,
     chapter_num: int,
-) -> tuple[list[AgentTool], dict[str, Any]]:
+) -> tuple[list[Tool[Any]], dict[str, Any]]:
     """
-    Builds sequential mutating Basic Memory ``AgentTool``s (``bm_write`` with
+    Builds sequential mutating Basic Memory tools (``bm_write`` with
     the Layer 2 semantic Create Gate, ``bm_edit``, and Layer 3
     ``merge_memory_notes``) plus a mutable stats dictionary.
     """
@@ -971,14 +945,14 @@ def create_memory_write_tools(
         "paths": [],
         "chapter_num": chapter_num,
     }
-    tools: list[AgentTool] = []
+    tools: list[Tool[Any]] = []
 
     write_spec = specs.get("bm_write")
     if write_spec is not None:
 
         async def _write_core(
-            arguments: Mapping[str, JSONValue],
-        ) -> AgentToolResult:
+            arguments: Mapping[str, Any],
+        ) -> str:
             confirm_new = bool(arguments.get("confirm_new", False))
             target_path = _clean_vault_path(
                 _resolve_target_write_path(arguments),
@@ -1100,7 +1074,6 @@ def create_memory_write_tools(
         tools.append(
             _make_memory_tool(
                 name="bm_write",
-                label=_TOOL_LABELS["bm_write"],
                 description=write_spec.description,
                 parameters=write_schema,
                 core=_write_core,
@@ -1118,11 +1091,11 @@ def create_memory_write_tools(
 
 def create_consolidation_tools(
     store: BookMemoryStore,
-) -> tuple[list[AgentTool], dict[str, Any]]:
+) -> tuple[list[Tool[Any]], dict[str, Any]]:
     """Builds tools for Layer 3 periodic duplicate consolidation."""
     specs = _spec_map(store)
     stats: dict[str, Any] = {"edits": 0, "merges": 0, "paths": []}
-    tools: list[AgentTool] = []
+    tools: list[Tool[Any]] = []
 
     edit_spec = specs.get("bm_edit")
     if edit_spec is not None:

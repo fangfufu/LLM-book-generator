@@ -2,16 +2,16 @@
 
 ## Test Suites Overview
 
-| Suite                                                                               | Scope                                                                                                                   | Key Techniques                      |
-| ----------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
-| [tests/test_config.py](../tests/test_config.py)                                     | YAML loading, tri-state toggles, bounds, `effective_max_chapters`, deprecation warnings                                 | Pure offline unit tests             |
-| [tests/test_book_tools.py](../tests/test_book_tools.py)                             | Flat primitive schemas, Architect/Editorial/Critic/Publishing tools, LaTeX error gate                                   | `FakeMemoryBackend`                 |
-| [tests/test_llm_api.py](../tests/test_llm_api.py)                                   | Providers, loopback proxy bypass, `/v1/models` probing, 3-tier compaction, nudges, loop guard, telemetry                | `FakeProvider`, mock HTTP           |
-| [tests/test_book_memory.py](../tests/test_book_memory.py)                           | Domain-neutral taxonomy, checkpoints, reconstruction, Temporal Firewall, Create Gate, archive-safe merge, consolidation | `FakeMemoryBackend`, `FakeProvider` |
-| [tests/test_processor_and_emitter.py](../tests/test_processor_and_emitter.py)       | HTML/LaTeX cleanup, adaptive Part offsets, TOC XML, harmonised titles, `_Marketing.docx`, `.md`                         | `python-docx` inspection            |
-| [tests/test_unified_pipeline.py](../tests/test_unified_pipeline.py)                 | Novel, fictional textbook, mixed layout, crash resume, prequel firewall, guardrails, telemetry, `--assemble-only`       | `FakeProvider`, `FakeMemoryBackend` |
-| [tests/test_basic_memory_integration.py](../tests/test_basic_memory_integration.py) | Real `basic-memory` MCP subprocess, taxonomy, Temporal Firewall, merge (`@pytest.mark.integration`)                     | Live `BasicMemoryMcpSession`        |
-| [tests/test_tau_live_integration.py](../tests/test_tau_live_integration.py)         | Live model streaming, `bm_*` continuity edits, action tool smoke tests (`@pytest.mark.integration`)                     | Local LLM endpoint + MCP            |
+| Suite                                                                               | Scope                                                                                                                   | Key Techniques                               |
+| ----------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
+| [tests/test_config.py](../tests/test_config.py)                                     | YAML loading, tri-state toggles, bounds, `effective_max_chapters`, deprecation warnings                                 | Pure offline unit tests                      |
+| [tests/test_book_tools.py](../tests/test_book_tools.py)                             | Flat primitive schemas, Architect/Editorial/Critic/Publishing tools, LaTeX error gate                                   | `FakeMemoryBackend`                          |
+| [tests/test_llm_api.py](../tests/test_llm_api.py)                                   | Providers, loopback proxy bypass, `/v1/models` probing, 3-tier compaction, nudges, loop guard, telemetry                | `ScriptedModel` (`FunctionModel`), mock HTTP |
+| [tests/test_book_memory.py](../tests/test_book_memory.py)                           | Domain-neutral taxonomy, checkpoints, reconstruction, Temporal Firewall, Create Gate, archive-safe merge, consolidation | `FakeMemoryBackend`, `ScriptedModel`         |
+| [tests/test_processor_and_emitter.py](../tests/test_processor_and_emitter.py)       | HTML/LaTeX cleanup, adaptive Part offsets, TOC XML, harmonised titles, `_Marketing.docx`, `.md`                         | `python-docx` inspection                     |
+| [tests/test_unified_pipeline.py](../tests/test_unified_pipeline.py)                 | Novel, fictional textbook, mixed layout, crash resume, prequel firewall, guardrails, telemetry, `--assemble-only`       | `ScriptedModel`, `FakeMemoryBackend`         |
+| [tests/test_basic_memory_integration.py](../tests/test_basic_memory_integration.py) | Real `basic-memory` MCP subprocess, taxonomy, Temporal Firewall, merge (`@pytest.mark.integration`)                     | Live `BasicMemoryMcpSession`                 |
+| [tests/test_llm_live_integration.py](../tests/test_llm_live_integration.py)         | Live model streaming, `bm_*` continuity edits, action tool smoke tests (`@pytest.mark.integration`)                     | Local LLM endpoint + MCP                     |
 
 ## Running Tests
 

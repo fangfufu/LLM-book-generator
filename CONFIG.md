@@ -56,27 +56,27 @@ Legacy keys from earlier single-mode schemas (`is_fiction`,
 
 ## 2. API, Agent & Memory Settings (`api_settings`)
 
-| Key                             | Type / Default                       | Behaviour                                                                                                              |
-| ------------------------------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
-| `provider`                      | string / `"llama_cpp"`               | Tau provider (`llama_cpp`, `ollama`, `lmstudio`, `vllm`, `openai`, `anthropic`, `google`, `openrouter`, `groq`, etc.). |
-| `model`                         | string / `"qwen4:Q8"`                | Model identifier passed to the selected provider.                                                                      |
-| `credentials_file`              | string / `"tau_credentials.json"`    | Tau `FileCredentialStore` path managed via CLI or GUI **Save Key**.                                                    |
-| `base_url`                      | string / `http://localhost:11434/v1` | OpenAI-compatible base URL for local servers (loopback hosts bypass system HTTP proxies).                              |
-| `thinking_level`                | string / `"low"`                     | Reasoning effort (`none`, `low`, `medium`, `high`).                                                                    |
-| `thinking_format`               | string / `"qwen-chat-template"`      | Extra template parameters (`qwen-chat-template`, `deepseek`, etc.).                                                    |
-| `max_turns`                     | int >= 0 / `0`                       | Agent loop turn cap (`0` disables artificial cap; duplicate-call loop guard still protects against stalls).            |
-| `context_window`                | int >= 0 / `0`                       | Context budget in tokens (`0` probes `/v1/models` and Tau's catalogue dynamically, falling back to `32768`).           |
-| `max_tokens`                    | int / omitted                        | Optional per-call output token cap.                                                                                    |
-| `timeout_seconds`               | number / `180`                       | HTTP request timeout per call.                                                                                         |
-| `default_max_retries`           | int / `10`                           | Retry count with backoff on transient failures.                                                                        |
-| `default_retry_delay_seconds`   | number / `5`                         | Base delay between retries.                                                                                            |
-| `terminate_on_api_failure`      | bool / `false`                       | Abort generation when an API call exhausts retries instead of continuing.                                              |
-| `base_cache_dir`                | string / `"output/api_cache"`        | Cache directory and per-run `equation_images/` scratch workspace.                                                      |
-| `base_memory_dir`               | string / `"output/memory"`           | Root directory for automatic per-book vaults and shared FastEmbed cache.                                               |
-| `memory_dir`                    | string / `""`                        | Explicit Basic Memory vault path to reuse across shared-universe books (overridden by `--memory-dir`).                 |
-| `basic_memory_command`          | string / `""`                        | Custom Basic Memory executable override (defaults to `basic-memory` or `uvx basic-memory`).                            |
-| `memory_semantic_search`        | bool / `true`                        | Enables hybrid semantic + lexical search and deduplication via FastEmbed.                                              |
-| `memory_consolidation_interval` | int >= 0 / `10`                      | Chapters between Layer 3 duplicate consolidation passes (`0` disables scheduled passes).                               |
+| Key                             | Type / Default                       | Behaviour                                                                                                                    |
+| ------------------------------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| `provider`                      | string / `"llama_cpp"`               | LLM provider (`llama_cpp`, `ollama`, `lmstudio`, `vllm`, `openai`, `anthropic`, `google`, `openrouter`, `groq`, etc.).       |
+| `model`                         | string / `"qwen4:Q8"`                | Model identifier passed to the selected provider.                                                                            |
+| `credentials_file`              | string / `"tau_credentials.json"`    | Internal `FileCredentialStore` path managed via CLI or GUI **Save Key**.                                                     |
+| `base_url`                      | string / `http://localhost:11434/v1` | OpenAI-compatible base URL for local servers (loopback hosts bypass system HTTP proxies).                                    |
+| `thinking_level`                | string / `"low"`                     | Reasoning effort (`none`, `low`, `medium`, `high`).                                                                          |
+| `thinking_format`               | string / `"qwen-chat-template"`      | Extra template parameters (`qwen-chat-template`, `deepseek`, etc.).                                                          |
+| `max_turns`                     | int >= 0 / `0`                       | Agent loop turn cap (`0` disables artificial cap; duplicate-call loop guard still protects against stalls).                  |
+| `context_window`                | int >= 0 / `0`                       | Context budget in tokens (`0` probes `/v1/models` and the built-in provider catalogue dynamically, falling back to `32768`). |
+| `max_tokens`                    | int / omitted                        | Optional per-call output token cap.                                                                                          |
+| `timeout_seconds`               | number / `180`                       | HTTP request timeout per call.                                                                                               |
+| `default_max_retries`           | int / `10`                           | Retry count with backoff on transient failures.                                                                              |
+| `default_retry_delay_seconds`   | number / `5`                         | Base delay between retries.                                                                                                  |
+| `terminate_on_api_failure`      | bool / `false`                       | Abort generation when an API call exhausts retries instead of continuing.                                                    |
+| `base_cache_dir`                | string / `"output/api_cache"`        | Cache directory and per-run `equation_images/` scratch workspace.                                                            |
+| `base_memory_dir`               | string / `"output/memory"`           | Root directory for automatic per-book vaults and shared FastEmbed cache.                                                     |
+| `memory_dir`                    | string / `""`                        | Explicit Basic Memory vault path to reuse across shared-universe books (overridden by `--memory-dir`).                       |
+| `basic_memory_command`          | string / `""`                        | Custom Basic Memory executable override (defaults to `basic-memory` or `uvx basic-memory`).                                  |
+| `memory_semantic_search`        | bool / `true`                        | Enables hybrid semantic + lexical search and deduplication via FastEmbed.                                                    |
+| `memory_consolidation_interval` | int >= 0 / `10`                      | Chapters between Layer 3 duplicate consolidation passes (`0` disables scheduled passes).                                     |
 
 ## 3. Styling & Diagnostics (`style_params`, `debug_options`)
 
