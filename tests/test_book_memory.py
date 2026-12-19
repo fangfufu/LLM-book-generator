@@ -99,7 +99,6 @@ class TestTaxonomyOverviewAndCheckpoints(unittest.TestCase):
         self.vault_dir = pathlib.Path(self._tmp.name) / "vault"
         self.slug = compute_book_slug("Quantum Foundations")
         self.config: dict[str, Any] = {
-            "llm_config": {"resolved_context_window": 16384},
             "basic_memory": {"memory_dir": str(self.vault_dir)},
             "generation_params": {"main_topic": "Quantum Foundations"},
         }
@@ -333,7 +332,6 @@ class TestSharedUniverseAndTemporalFirewall(unittest.TestCase):
         self.b1_slug = compute_book_slug("Chronicles Era Two")
         self.b2_slug = compute_book_slug("Chronicles Era One Prequel")
         self.cfg: dict[str, Any] = {
-            "llm_config": {"resolved_context_window": 16384},
             "basic_memory": {"memory_dir": str(self.vault_dir)},
         }
         self.backend = FakeMemoryBackend(self.vault_dir, book_slug=self.b1_slug)
@@ -548,7 +546,6 @@ class TestContinuityAndSchemaHelpers(unittest.TestCase):
             vault = pathlib.Path(tmp) / "vault"
             slug = compute_book_slug("Algorithmic Design")
             cfg: dict[str, Any] = {
-                "llm_config": {"resolved_context_window": 4096},
                 "resolved_context_window": 4096,
                 "basic_memory": {"memory_dir": str(vault)},
             }

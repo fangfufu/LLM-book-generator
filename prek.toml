@@ -87,14 +87,16 @@ hooks = [
   {
     id = "pyright",
     name = "pyright",
-    entry = "pyright",
+    entry = "uv",
+    args = ["run", "pyright"],
     language = "system",
     pass_filenames = false
   },
   {
     id = "pytest",
     name = "pytest",
-    entry = "pytest",
+    entry = "uv",
+    args = ["run", "pytest"],
     language = "system",
     pass_filenames = false
   }
